@@ -137,6 +137,7 @@ pub fn run(options: Options) -> Result<()> {
         })
         .add_systems(Update, capture);
     }
+    crate::capture_ready::install(&mut app);
     app.run();
     Ok(())
 }
@@ -221,6 +222,8 @@ fn apply_orbit(orbit: Res<Orbit>, mut camera: Query<&mut Transform, With<Camera3
 
 fn capture(
     mut commands: Commands,
+    readiness: Res<crate::capture_ready::CaptureReady>,
+    mut waiting: Local<bool>,
     mut loaded: ResMut<Loaded>,
     mut capture: ResMut<Capture>,
     mut exit: MessageWriter<AppExit>,
@@ -238,6 +241,8 @@ fn capture(
         None if loaded.frames_since >= SETTLE_FRAMES
             && loaded.ready_at.is_some_and(|t| t.elapsed() >= SETTLE_TIME) =>
         {
+            if !readiness.allow(&mut waiting) { return; }
+            readiness.log();
             commands
                 .spawn(Screenshot::primary_window())
                 .observe(save_to_disk(capture.path.clone()));

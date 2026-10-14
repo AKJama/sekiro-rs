@@ -509,6 +509,106 @@ fn probe_array(dir: &std::path::Path, probes: &MapProbes, diffuse: bool) -> anyh
     Ok(image)
 }
 
+/// Append a conservative world-space grid to the existing GI storage buffer.
+/// Lists retain record order, including enclosing boxes, so blending is unchanged.
+fn irradiance_grid(data: &mut Vec<u32>, records: &[[u32; 52]]) {
+    if records.is_empty() {
+        return;
+    }
+    let bounds: Vec<_> = records
+        .iter()
+        .map(|r| {
+            let min = Vec3::from_array(std::array::from_fn(|i| f32::from_bits(r[24 + i])));
+            let max = Vec3::from_array(std::array::from_fn(|i| f32::from_bits(r[28 + i])));
+            (min, max)
+        })
+        .collect();
+    // Whole-map parent boxes must not stretch the grid over kilometres of empty space.
+    let global: Vec<_> = bounds
+        .iter()
+        .map(|(min, max)| (*max - *min).max_element() > 512.)
+        .collect();
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for ((lo, hi), global) in bounds.iter().zip(&global) {
+        if !global {
+            min = min.min(*lo);
+            max = max.max(*hi);
+        }
+    }
+    let mut cell_size = 32.;
+    let (origin, dimensions) = if min.is_finite() {
+        loop {
+            let origin = (min / cell_size).floor() * cell_size;
+            // One extra cell covers inclusive maximum faces and roundoff at grid edges.
+            let dimensions = ((max - origin) / cell_size).ceil().as_uvec3() + UVec3::ONE;
+            if dimensions.max_element() <= 128 && dimensions.as_u64vec3().element_product() <= 32768
+            {
+                break (origin, dimensions);
+            }
+            cell_size *= 2.;
+        }
+    } else {
+        (Vec3::ZERO, UVec3::ONE)
+    };
+    let cells = dimensions.element_product() as usize;
+    let mut lists = vec![Vec::<u32>::new(); cells];
+    let mut outside = Vec::new();
+    for (index, ((min, max), global)) in bounds.iter().zip(&global).enumerate() {
+        if *global {
+            outside.push(index as u32);
+            for list in &mut lists {
+                list.push(index as u32);
+            }
+        } else {
+            // Expand by one cell: CPU/GPU rounding cannot exclude a touching AABB.
+            let lo = (((*min - origin) / cell_size).floor() - Vec3::ONE)
+                .max(Vec3::ZERO)
+                .as_uvec3();
+            let hi = (((*max - origin) / cell_size).floor() + Vec3::ONE)
+                .max(Vec3::ZERO)
+                .as_uvec3()
+                .min(dimensions - UVec3::ONE);
+            for z in lo.z..=hi.z {
+                for y in lo.y..=hi.y {
+                    for x in lo.x..=hi.x {
+                        let cell = x + dimensions.x * (y + dimensions.y * z);
+                        lists[cell as usize].push(index as u32);
+                    }
+                }
+            }
+        }
+    }
+    let metadata = data.len();
+    data[2] = metadata as u32;
+    data.extend(origin.to_array().map(f32::to_bits));
+    data.push(0);
+    data.extend([cell_size.recip().to_bits(); 4]);
+    data.extend(dimensions.to_array());
+    data.push(0);
+    data.extend([0; 4]);
+    let table = data.len();
+    data.resize(table + cells * 2, 0);
+    data[metadata + 12] = data.len() as u32;
+    data[metadata + 13] = outside.len() as u32;
+    data.extend(&outside);
+    for (cell, list) in lists.iter().enumerate() {
+        data[table + cell * 2] = data.len() as u32;
+        data[table + cell * 2 + 1] = list.len() as u32;
+        data.extend(list);
+    }
+    info!(
+        "GIIV grid: {}x{}x{}, cell {cell_size} m, candidates mean {:.1}, max {}, outside {}, {} KiB",
+        dimensions.x,
+        dimensions.y,
+        dimensions.z,
+        lists.iter().map(Vec::len).sum::<usize>() as f64 / cells as f64,
+        lists.iter().map(Vec::len).max().unwrap_or(0),
+        outside.len(),
+        (data.len() - metadata) * 4 / 1024,
+    );
+}
+
 pub fn install_irradiance(
     app: &mut App,
     dir: &std::path::Path,
@@ -617,8 +717,13 @@ pub fn install_irradiance(
     let count = records.len();
     let atlas = irradiance_atlas(&mut records, &voxels)?;
     let mut data = vec![count as u32, u32::from(enabled), 0, 0];
-    for record in records {
+    for record in &records {
         data.extend(record);
+    }
+    irradiance_grid(&mut data, &records);
+    // Diagnostic control uses the same executable, atlas and records as the grid path.
+    if std::env::args().any(|a| a == "--gi-full-scan") {
+        data[2] = 0;
     }
     let buffer = app
         .world_mut()
@@ -991,6 +1096,98 @@ pub fn apply_lighting(
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+    #[test]
+    fn grid_preserves_ordered_receiver_coverage_at_boundaries() {
+        fn record(position: Vec3, size: Vec3, rotation: Quat) -> [u32; 52] {
+            let mut r = [0; 52];
+            let center = position + rotation * Vec3::Y * size.y * 0.5;
+            let extent = Mat3::from_quat(rotation).abs() * size * 0.5;
+            r[24..27].copy_from_slice(&(center - extent).to_array().map(f32::to_bits));
+            r[28..31].copy_from_slice(&(center + extent).to_array().map(f32::to_bits));
+            r
+        }
+        let parent = record(Vec3::splat(-2500.), Vec3::splat(5000.), Quat::IDENTITY);
+        let local: Vec<_> = (0..142)
+            .map(|i| {
+                record(
+                    Vec3::new((i % 12) as f32 * 32. - 160., -768., (i / 12) as f32 * 32.),
+                    Vec3::new(20., 32., 24.),
+                    Quat::from_rotation_y(i as f32 * 0.17),
+                )
+            })
+            .collect();
+        for records in [vec![], vec![parent], [vec![parent], local].concat()] {
+            let mut data = vec![records.len() as u32, 1, 0, 0];
+            for r in &records {
+                data.extend(r);
+            }
+            irradiance_grid(&mut data, &records);
+            if records.is_empty() {
+                assert_eq!(data[2], 0);
+                continue;
+            }
+            let grid = data[2] as usize;
+            let origin = Vec3::from_array(std::array::from_fn(|i| f32::from_bits(data[grid + i])));
+            let inverse = f32::from_bits(data[grid + 4]);
+            let dims = UVec3::new(data[grid + 8], data[grid + 9], data[grid + 10]);
+            let bounds: Vec<_> = records
+                .iter()
+                .map(|r| {
+                    (
+                        Vec3::from_array(std::array::from_fn(|i| f32::from_bits(r[24 + i]))),
+                        Vec3::from_array(std::array::from_fn(|i| f32::from_bits(r[28 + i]))),
+                    )
+                })
+                .collect();
+            let mut positions = vec![Vec3::splat(-10000.), Vec3::splat(10000.)];
+            for (min, max) in &bounds {
+                for x in [min.x, max.x, (min.x + max.x) * 0.5] {
+                    for y in [min.y, max.y, (min.y + max.y) * 0.5] {
+                        for z in [min.z, max.z, (min.z + max.z) * 0.5] {
+                            for epsilon in [-0.001, 0., 0.001] {
+                                positions.push(Vec3::new(x, y, z) + Vec3::splat(epsilon));
+                            }
+                        }
+                    }
+                }
+            }
+            for z in 0..=dims.z {
+                for x in 0..=dims.x {
+                    positions.push(origin + Vec3::new(x as f32, 1., z as f32) / inverse);
+                }
+            }
+            for position in positions {
+                let cell = ((position - origin) * inverse).floor();
+                let entry = if cell.cmpge(Vec3::ZERO).all() && cell.cmplt(dims.as_vec3()).all() {
+                    let c = cell.as_uvec3();
+                    grid + 16 + 2 * (c.x + dims.x * (c.y + dims.y * c.z)) as usize
+                } else {
+                    grid + 12
+                };
+                let start = data[entry] as usize;
+                let candidates = &data[start..start + data[entry + 1] as usize];
+                assert!(candidates.windows(2).all(|w| w[0] < w[1]));
+                let contains = |i: usize| {
+                    position.cmpge(bounds[i].0).all() && position.cmple(bounds[i].1).all()
+                };
+                let full: Vec<_> = (0..records.len()).filter(|i| contains(*i)).collect();
+                let filtered: Vec<_> = candidates
+                    .iter()
+                    .map(|i| *i as usize)
+                    .filter(|i| contains(*i))
+                    .collect();
+                assert_eq!(filtered, full, "receiver {position:?}");
+            }
+            if records.len() > 1 {
+                let max_candidates = (0..dims.element_product() as usize)
+                    .map(|i| data[grid + 16 + i * 2 + 1])
+                    .max()
+                    .unwrap();
+                assert!(max_candidates < records.len() as u32 / 2);
+            }
+        }
+    }
+
     #[test]
     fn atlas_preserves_independent_coefficient_resolutions() {
         let mut record = [0u32; 52];

@@ -713,6 +713,7 @@ pub fn run(options: Options) -> Result<()> {
             crate::arena_b::install(&mut app, &cache, &id)?;
         }
     }
+    crate::capture_ready::install(&mut app);
     app.run();
     Ok(())
 }
@@ -1737,16 +1738,23 @@ fn hud(
 
 fn capture(
     mut commands: Commands,
+    readiness: Res<crate::capture_ready::CaptureReady>,
+    map_pending: Option<Res<map::Pending>>,
+    mut waiting: Local<bool>,
     sim: NonSend<Sim>,
     mut cap: ResMut<Captures>,
     rigs: Query<&Rig>,
     mut exit: MessageWriter<AppExit>,
     replay: Option<Res<crate::input_replay::InputReplay>>,
 ) {
-    if !rigs.iter().all(|r| r.bound) {
+    if rigs.is_empty() || !rigs.iter().all(|r| r.bound)
+        || map_pending.as_ref().is_some_and(|p| !p.loaded()) {
         return;
     }
     let step = sim.step;
+    if cap.pending.iter().any(|(s, _)| *s <= step) && !readiness.allow(&mut waiting) {
+        return;
+    }
     let due: Vec<PathBuf> = cap
         .pending
         .iter()
@@ -1755,6 +1763,7 @@ fn capture(
         .collect();
     cap.pending.retain(|(s, _)| *s > step);
     for path in due {
+        readiness.log();
         commands
             .spawn(Screenshot::primary_window())
             .observe(save_to_disk(path.clone()));

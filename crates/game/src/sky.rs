@@ -525,6 +525,33 @@ fn update(
 mod tests {
     use super::*;
     #[test]
+    fn exported_group_mapping_measurement() {
+        let cache = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cache");
+        let Ok(bytes) = std::fs::read(cache.join("raw/map/mapstudio/m89_00_00_99.msb")) else {
+            return;
+        };
+        let msb = sekiro_formats::msb::parse(&bytes).unwrap();
+        let json: Value = serde_json::from_slice(
+            &std::fs::read(cache.join("maps/m89_00_00_99/sky.json")).unwrap(),
+        )
+        .unwrap();
+        let mut groups = BTreeMap::new();
+        for part in &msb.parts {
+            if let Some(model) = msb.model(part) {
+                for &group in &part.entity_group_ids {
+                    if group > 0 {
+                        groups.insert(group, model.name.clone());
+                    }
+                }
+            }
+        }
+        for group in [8907060, 8907070, 8907080, 8907100] {
+            let name = &groups[&group];
+            println!("group {group}: {name}, exported={}", !json["models"][name].is_null());
+        }
+        println!("illusion m900085 exported={}", !json["models"]["m900085"].is_null());
+    }
+    #[test]
     fn sky_radiance_uses_the_same_bridge_as_white_diffuse_sunlight() {
         let exposure = bevy::camera::Exposure::default().exposure();
         // Native white sky radiance and a white Lambert surface at normal incidence

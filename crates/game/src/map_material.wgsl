@@ -80,9 +80,25 @@ struct NativeAmbient { irradiance: vec3<f32>, lambert: vec3<f32>, specular: vec3
 fn gi_lighting(slot: u32, position: vec3<f32>, normal: vec3<f32>, reflection: vec3<f32>, mip: f32) -> NativeAmbient {
     var result: NativeAmbient;
     let n = vec3(-normal.x, normal.y, normal.z);
+    var count = gi_word(slot,0u);
+    var candidates = 0u;
+    let grid = gi_word(slot,2u);
+    if grid != 0u {
+        let cell = floor((position-gi_vec(slot,grid).xyz)*gi_vec(slot,grid+4u).xyz);
+        let dimensions = vec3(gi_word(slot,grid+8u),gi_word(slot,grid+9u),gi_word(slot,grid+10u));
+        var entry = grid+12u; // Outside the local grid, only enclosing boxes can contribute.
+        if all(cell>=vec3(0.0)) && all(cell<vec3<f32>(dimensions)) {
+            let c = vec3<u32>(cell);
+            entry = grid+16u+2u*(c.x+dimensions.x*(c.y+dimensions.y*c.z));
+        }
+        candidates = gi_word(slot,entry);
+        count = gi_word(slot,entry+1u);
+    }
     // Large enclosing boxes first; smaller authored regions fade over their parent.
-    for (var i=0u; i<gi_word(slot,0u); i+=1u) {
-        let r = 4u+i*52u;
+    for (var i=0u; i<count; i+=1u) {
+        var index = i;
+        if grid != 0u { index = gi_word(slot,candidates+i); }
+        let r = 4u+index*52u;
         if any(position<gi_vec(slot,r+24u).xyz) || any(position>gi_vec(slot,r+28u).xyz) { continue; }
         let transform = mat4x4(gi_vec(slot,r),gi_vec(slot,r+4u),gi_vec(slot,r+8u),gi_vec(slot,r+12u));
         let uv = (transform*vec4(position,1.0)).xyz;

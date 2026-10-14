@@ -734,6 +734,7 @@ pub fn run(options: Options) -> Result<()> {
         })
         .add_systems(Update, capture.after(track_loading));
     }
+    crate::capture_ready::install(&mut app);
     app.run();
     Ok(())
 }
@@ -1546,7 +1547,8 @@ fn capture(
     pending: Res<Pending>,
     mut capture: ResMut<Capture>,
     stats: CaptureStats,
-    probe: Option<Res<crate::perf_log::RenderProbe>>,
+    readiness: Res<crate::capture_ready::CaptureReady>,
+    mut waiting: Local<bool>,
 
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -1566,9 +1568,10 @@ fn capture(
     };
     match capture.requested {
         None if loaded.elapsed().as_secs_f32() >= capture.at => {
-            if probe.as_ref().is_some_and(|p| p.take().4 > 0) {
+            if !readiness.allow(&mut waiting) {
                 return;
             }
+            readiness.log();
             let fps = diagnostics
                 .get(&FrameTimeDiagnosticsPlugin::FPS)
                 .and_then(|d| d.smoothed())

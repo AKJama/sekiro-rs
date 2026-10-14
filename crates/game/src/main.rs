@@ -30,6 +30,7 @@ mod brain_overlay;
 mod brain_stage;
 mod bullet_fx;
 mod character;
+mod capture_ready;
 mod cloth;
 mod combat_hud;
 mod deathblow_demo;
@@ -44,6 +45,7 @@ mod lightning_fx;
 mod map;
 mod menu;
 mod perf_log;
+mod presentation;
 mod play;
 mod viewer;
 

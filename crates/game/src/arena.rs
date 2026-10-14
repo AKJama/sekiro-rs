@@ -126,6 +126,7 @@ pub fn run(options: Options) -> Result<()> {
         })
         .add_systems(Update, capture.after(animate));
     }
+    crate::capture_ready::install(&mut app);
     app.run();
     Ok(())
 }
@@ -272,6 +273,8 @@ fn hud(
 
 fn capture(
     mut commands: Commands,
+    readiness: Res<crate::capture_ready::CaptureReady>,
+    mut waiting: Local<bool>,
     time: Res<Time>,
     mut cap: ResMut<Capture>,
     rigs: Query<&Rig>,
@@ -284,6 +287,8 @@ fn capture(
     *since += time.delta_secs();
     let since = *since;
     if !cap.requested && since >= cap.at {
+        if !readiness.allow(&mut waiting) { return; }
+        readiness.log();
         commands
             .spawn(Screenshot::primary_window())
             .observe(save_to_disk(cap.path.clone()));
