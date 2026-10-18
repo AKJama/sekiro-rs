@@ -1,5 +1,17 @@
 # Known fidelity approximations
 
+## Loading presentation
+
+Loading tips use `KnowledgeLoadScreenItemParam.msgId` to pair the installed English loading-title and loading-text FMGs.
+Its unlock and invalid flags filter tips against the evaluated map story flags; persistent menu/tutorial progression is not yet simulated, so only unconditional tips appear when those flags are unavailable.
+The first eligible tip and one of the fifteen installed loading pictures are selected randomly; no area-to-picture mapping was found in the extracted loading param or menu layouts.
+Enter or gamepad South advances through eligible tips in param order without changing the picture or loading readiness.
+The font uses the installed `engus_std/font.gfx` DefineFont3 outlines, advances and kerning converted to sfnt during extraction.
+Text rasterization and shadowing use Bevy rather than Scaleform, and tip key-guide markup currently resolves to this engine's default keyboard labels.
+The rule, bar, end caps and South icon use installed menu atlas sprites with layout measured against the 2560x1440 retail reference.
+The cached artwork retains its authored black bars and is fitted with the entire 16:9 presentation inside other window shapes.
+`--loading-shot <png> --loading-tip 101 --loading-image 11` captures the actual play loading screen and exits automatically for visual comparison.
+
 ## Exposure and tone
 
 Mode 7 now uses the native base-two sensitometric exponentials; the earlier natural-exponential transcription is corrected.

@@ -12,6 +12,7 @@ use sekiro_formats::{bnd4, dvd::Vfs};
 
 mod anims;
 mod maps;
+mod loading;
 mod menu;
 mod models;
 mod params;
@@ -34,6 +35,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Extract loading tips, artwork, HUD sprites and the installed font to cache/menu/loading.
+    Loading,
     /// Extract the five wire HUD sprites to cache/menu/wire.
     Menu,
     /// Unpack every archive entry to cache/raw, decompressed, with binders expanded alongside.
@@ -126,6 +129,7 @@ fn main() -> Result<()> {
     }
     let vfs = open_vfs(&cli.game, &cli.cache)?;
     match cli.command {
+        Command::Loading => loading::export(&vfs, &cli.cache)?,
         Command::Menu => menu::export(&vfs, &cli.cache)?,
         Command::List { filter } => {
             let mut paths: Vec<_> = vfs

@@ -703,7 +703,7 @@ pub fn run(options: Options) -> Result<()> {
     // Wolf's and the enemy's models load before the map's GLBs are queued.
     .add_systems(Startup, setup.before(map::MapSpawn))
     .init_resource::<play_gate::PlayGate>()
-    .add_systems(Startup, play_gate::spawn_screen)
+    .add_plugins(crate::loading_screen::LoadingScreenPlugin)
     .add_systems(
         Update,
         (play_gate::check_render, play_gate::update)

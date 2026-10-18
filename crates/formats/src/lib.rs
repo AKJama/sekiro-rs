@@ -15,6 +15,7 @@ pub mod emedf;
 pub mod emevd;
 pub mod fev;
 pub mod flver;
+pub mod fmg;
 pub mod fsb;
 pub mod fxr;
 pub mod fxr_json;

@@ -43,6 +43,7 @@ mod fxr_tree;
 mod input_replay;
 mod lighting;
 mod lighting_selection;
+mod loading_screen;
 mod lightning_fx;
 mod map;
 mod map_fog_surface;

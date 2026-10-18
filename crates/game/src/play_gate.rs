@@ -132,64 +132,12 @@ impl PlayGate {
     }
 }
 
-#[derive(Component)]
-pub(super) struct LoadingScreen;
-
-#[derive(Component)]
-pub(super) struct LoadingBar;
+pub(super) use crate::loading_screen::{LoadingBar, LoadingScreen};
 
 /// Run condition: the loading screen is still up. Once play starts it is despawned and the
 /// gate's systems stop running.
 pub(super) fn loading(screens: Query<(), With<LoadingScreen>>) -> bool {
     !screens.is_empty()
-}
-
-pub(super) fn spawn_screen(mut commands: Commands) {
-    commands
-        .spawn((
-            LoadingScreen,
-            Node {
-                position_type: PositionType::Absolute,
-                width: percent(100),
-                height: percent(100),
-                flex_direction: FlexDirection::Column,
-                justify_content: JustifyContent::FlexEnd,
-                align_items: AlignItems::FlexEnd,
-                padding: UiRect::all(px(48)),
-                row_gap: px(10),
-                ..default()
-            },
-            BackgroundColor(Color::BLACK),
-            GlobalZIndex(100),
-        ))
-        .with_children(|screen| {
-            screen.spawn((
-                Text::new("Loading"),
-                TextFont {
-                    font_size: bevy::text::FontSize::Px(22.0),
-                    ..default()
-                },
-                TextColor(Color::srgb(0.85, 0.82, 0.75)),
-            ));
-            screen
-                .spawn((
-                    Node {
-                        width: px(320),
-                        height: px(4),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgb(0.2, 0.2, 0.2)),
-                ))
-                .with_child((
-                    LoadingBar,
-                    Node {
-                        width: percent(0),
-                        height: percent(100),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgb(0.85, 0.82, 0.75)),
-                ));
-        });
 }
 
 #[allow(clippy::too_many_arguments)]
