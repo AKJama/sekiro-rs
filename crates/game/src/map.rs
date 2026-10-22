@@ -1395,6 +1395,11 @@ fn visual_stats(
     pending: Res<Pending>,
     diagnostics: Res<DiagnosticsStore>,
     probe: Option<Res<crate::perf_log::RenderProbe>>,
+    cascades: Query<(
+        &bevy::camera::visibility::CascadesVisibleEntities,
+        &bevy::light::Cascades,
+    )>,
+    bounds: Query<(&Aabb, &GlobalTransform)>,
     mut last: Local<u32>,
 ) {
     let seconds = pending.loaded_for() as u32;
@@ -1402,6 +1407,35 @@ fn visual_stats(
         return;
     }
     *last = seconds;
+    // Sun shadow casters per cascade, nearest first, for each view the sun shadows.
+    for (visible, fitted) in &cascades {
+        for (view, per_cascade) in &visible.entities {
+            let counts: Vec<usize> = per_cascade.iter().map(|v| v.entities.len()).collect();
+            info!("visual stats: shadow casters per cascade {counts:?}");
+            let Some(fitted) = fitted.cascades.get(view) else {
+                continue;
+            };
+            for (i, (v, c)) in per_cascade.iter().zip(fitted).enumerate() {
+                let mut hist = [0usize; 5];
+                for &e in &v.entities {
+                    let Ok((aabb, t)) = bounds.get(e) else {
+                        continue;
+                    };
+                    let size = 2.0 * (Vec3::from(aabb.half_extents) * t.scale().abs()).length();
+                    let texels = size / c.texel_size;
+                    let bin = [0.5, 1.0, 2.0, 4.0]
+                        .iter()
+                        .position(|&b| texels < b)
+                        .unwrap_or(4);
+                    hist[bin] += 1;
+                }
+                info!(
+                    "visual stats: cascade {i} texel {:.3} m, casters by size in texels <0.5/<1/<2/<4/>=4 {hist:?}",
+                    c.texel_size
+                );
+            }
+        }
+    }
     let frame = diagnostics
         .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
         .and_then(|d| d.smoothed())
