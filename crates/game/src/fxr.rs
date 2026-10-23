@@ -1859,6 +1859,8 @@ fn render(
     let Some(cam) = camera.iter().next() else {
         return;
     };
+    // The levels of detail of the next steps (#273).
+    player.lib.cam = Some(cam.translation());
     let _timer = crate::perf_log::SystemTimer::start("fxr");
     let white = white
         .get_or_insert_with(|| {
