@@ -18,6 +18,8 @@ use anyhow::Context as ContextExt;
 use bevy::light::{EnvironmentMapLight, GlobalAmbientLight, Skybox};
 #[path = "fog.rs"]
 pub(crate) mod fog;
+#[path = "lens_dof.rs"]
+pub(crate) mod lens_dof;
 use bevy::prelude::*;
 use sekiro_formats::gparam::Gparam;
 
@@ -28,6 +30,10 @@ use bevy::post_process::{auto_exposure::AutoExposure, bloom::Bloom};
 use bevy::render::view::ColorGrading;
 use bevy::render::view::{DebandDither, Tonemapping};
 
+#[path = "depth_sampling.rs"]
+pub(crate) mod depth_sampling;
+#[path = "sun_glow.rs"]
+pub(crate) mod sun_glow;
 #[path = "tonemap.rs"]
 pub(crate) mod tonemap;
 
@@ -46,8 +52,11 @@ impl Plugin for PostEffectsPlugin {
         app.add_plugins((
             grading::GradingPlugin,
             fog::FogPlugin,
+            lens_dof::LensDofPlugin,
+            sun_glow::SunGlowPlugin,
             tonemap::NativePostPlugin,
-        ));
+        ))
+        .add_systems(PostUpdate, depth_sampling::sync_depth_sampling);
     }
 }
 
@@ -135,13 +144,7 @@ struct PostSettings {
 
 impl PostSettings {
     fn from_gparam(g: &Gparam, id: i32, hour: f32) -> Self {
-        let get = |group, name, fallback| {
-            g.param(group, name)
-                .and_then(|p| p.at(id, hour))
-                .and_then(|v| v.first().copied())
-                .filter(|v| v.is_finite())
-                .unwrap_or(fallback)
-        };
+        let get = |group, name, fallback| g.f32_at(group, name, id, hour).unwrap_or(fallback);
         let lut = (get("ColorGrading", "Enable", 0.) > 0.5).then(|| {
             g.param("ColorGrading", "LutSourceId")
                 .and_then(|p| p.nearest(id, hour))
@@ -316,10 +319,13 @@ fn apply_post_effects(
     if resolved.is_none() || lighting.is_changed() || effects.is_changed() {
         let (set, next) = AppliedPost::resolve(&lighting, &effects);
         if resolved.as_ref() != Some(&next) {
-            info!(
-                "map native post: row {} at {:.1} h from {}: {set:?}, upload={:?}; CPU mappings from SHADER-INPUTS.md",
-                lighting.light_set, lighting.hour, lighting.source, next.0
-            );
+            // Logged once a fade settles, not on every blended frame.
+            if lighting.fade.is_none() {
+                info!(
+                    "map native post: row {} at {:.1} h from {}: {set:?}, upload={:?}; CPU mappings from SHADER-INPUTS.md",
+                    lighting.light_set, lighting.hour, lighting.source, next.0
+                );
+            }
             *resolved = Some(next);
         }
     }
@@ -350,24 +356,36 @@ fn apply_post_effects(
     }
 }
 
-/// The LightSet row map pieces and objects authoring MSB light set 0 are drawn with.
-/// Native lights each instance with its own light set; collision rows (100, 110, ...) light
-/// the characters. See docs/LIGHTING.md, "Per-part light sets" (#30).
-pub const MAP_PART_LIGHT_SET: i32 = 0;
-
-/// Whether a map part with this MSB light set id follows the collision-selected row.
-pub fn part_follows_scene(msb_light_set: i32) -> bool {
-    msb_light_set > MAP_PART_LIGHT_SET
+/// A surface's own LightSet row: the MSB light set id its map part authors (0 on nearly every
+/// piece and object, 100 to 130 on a few). Native lights each instance with its own row; see
+/// docs/LIGHTING.md, "Per-part light sets" (#30, #67).
+/// `None` for characters and parts authoring none (-1), which follow the collision-selected
+/// row, and for every surface under `SEKIRO_ABLATE=scenelight` or `SEKIRO_LIGHT_SET`.
+pub fn own_light_set(msb_light_set: Option<i32>) -> Option<i32> {
+    msb_light_set.filter(|&id| id >= 0 && !ablate("scenelight") && forced_light_set().is_none())
 }
 
-/// The LightSet row a map surface is drawn with: row 0 for the ordinary MSB light set 0, or
-/// the collision-selected `scene` row for characters and for the few parts that author another
-/// set. `SEKIRO_ABLATE=scenelight` and `SEKIRO_LIGHT_SET` put every surface on the scene row.
-pub fn part_light_set(scene: i32, follows_scene: bool) -> i32 {
-    if follows_scene || ablate("scenelight") || forced_light_set().is_some() {
-        scene
-    } else {
-        MAP_PART_LIGHT_SET
+/// A LightSet whose rows each author only a sun of their own power `W`, for tests.
+#[cfg(test)]
+pub(crate) fn sun_rows(rows: &[(i32, f32)]) -> Gparam {
+    use sekiro_formats::gparam::{Entry, Group, Param, Value};
+    Gparam {
+        groups: vec![Group {
+            name: "LightSet".into(),
+            display_name: String::new(),
+            params: vec![Param {
+                name: "DiffColor0".into(),
+                display_name: String::new(),
+                entries: rows
+                    .iter()
+                    .map(|&(id, w)| Entry {
+                        id,
+                        time: 12.,
+                        value: Value::Vec4([1., 1., 1., w]),
+                    })
+                    .collect(),
+            }],
+        }],
     }
 }
 
@@ -413,6 +431,93 @@ pub fn forced_light_set() -> Option<i32> {
 pub const SCENE_TO_BEVY: f32 = 3_135.61;
 /// BTL candela mapping shares the bridge; BTL native units remain open.
 pub const LOCAL_LUMENS_PER_UNIT: f32 = SCENE_TO_BEVY * 4.0 * std::f32::consts::PI;
+
+/// The native view-distance fade of a local light (`20d9c0`, called by the point and spot light
+/// builders): full while the light's near edge (`depth - radius`, `depth` along the camera's
+/// view axis) is within `view_distance`, then a linear ramp to zero over 7 percent of it, at
+/// most 10 m (`.rdata` 0.07 and 10.0). A light without a view distance never fades (#83).
+pub(crate) fn light_view_fade(view_distance: f32, depth: f32, radius: f32) -> f32 {
+    if view_distance <= 0. {
+        return 1.;
+    }
+    let ramp = light_fade_band(view_distance);
+    ((view_distance + ramp - (depth - radius)) / ramp).clamp(0., 1.)
+}
+
+/// The width of the [`light_view_fade`] ramp.
+pub(crate) fn light_fade_band(view_distance: f32) -> f32 {
+    (view_distance * 0.07).min(10.)
+}
+
+/// `localLightDistFactor` (GConfig +0x4c, read by `142260`) at the High lighting quality.
+pub const LOCAL_LIGHT_DIST_FACTOR: f32 = 1.;
+
+/// The scene's `LightCollect` auto view distance for BTL lights without their own: the record
+/// `142260` reads at +0x68..+0x74, which `28e6d0` binds to the `Setting Info[Yebis]` params
+/// below (docs/MAP-FX.md).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightCollect {
+    pub auto: bool,
+    pub base: f32,
+    pub scaler: f32,
+    pub max: f32,
+}
+
+impl LightCollect {
+    /// `mapbase.gparam`, which every map stacks over `default.gparam` and no Ashina file
+    /// overrides.
+    pub const MAPBASE: Self = Self {
+        auto: true,
+        base: 10.,
+        scaler: 10.,
+        max: 130.,
+    };
+
+    pub fn from_gparam(g: &Gparam, id: i32, hour: f32) -> Self {
+        let id = g.light_row(id);
+        let m = Self::MAPBASE;
+        let get = |name, fallback| g.f32_at("Setting Info", name, id, hour).unwrap_or(fallback);
+        let auto = g
+            .param("Setting Info", "LightCollect- Auto Compute Enable")
+            .and_then(|p| p.nearest(id, hour))
+            .and_then(|v| v.first().copied())
+            .map_or(m.auto, |v| v >= 0.5);
+        Self {
+            auto,
+            base: get("LightCollect- BaseDist", m.base),
+            scaler: get("LightCollect-DistScaler", m.scaler),
+            max: get("LightCollect-DistMax", m.max),
+        }
+        .ablated()
+    }
+
+    /// [`Self::MAPBASE`], for a scene without draw params.
+    pub fn fallback() -> Self {
+        Self::MAPBASE.ablated()
+    }
+
+    /// Diagnostic `SEKIRO_ABLATE=nolightcollect` turns the auto distance off, as before #339.
+    fn ablated(self) -> Self {
+        Self {
+            auto: !ablate("nolightcollect") && self.auto,
+            ..self
+        }
+    }
+
+    /// The view distance `20d9c0` culls a light of cull `radius` (twice the BTL range) at: its
+    /// own (BTL) view distance, else `min(base + radius * scaler, max)` when auto compute is on,
+    /// times [`LOCAL_LIGHT_DIST_FACTOR`]. `None` when neither applies: the light never culls.
+    pub fn distance(&self, own: f32, radius: f32) -> Option<f32> {
+        let distance = if own > 0. {
+            own
+        } else if self.auto {
+            (self.base + radius * self.scaler).min(self.max)
+        } else {
+            return None;
+        };
+        Some(distance * LOCAL_LIGHT_DIST_FACTOR)
+    }
+}
 
 #[derive(Resource, Clone, Debug, PartialEq)]
 pub struct ShadowSettings {
@@ -505,10 +610,8 @@ impl ShadowSettings {
     /// a `--shadow` distance. Runs at start and on every light-file or hour change (#65).
     pub fn read_shadow_param(&mut self, g: &Gparam, hour: f32) {
         let shadow_param = |name: &str, fallback: f32| {
-            g.param("ShadowParam", name)
-                .and_then(|p| p.at(0, hour))
-                .and_then(|v| v.first().copied())
-                .filter(|v| v.is_finite() && *v > 0.)
+            g.f32_at("ShadowParam", name, 0, hour)
+                .filter(|v| *v > 0.)
                 .unwrap_or(fallback)
         };
         // Receivers keep the sun shadow lookup to the native far fade; see LIGHTING.md (#9).
@@ -834,6 +937,7 @@ pub fn install_irradiance(
         .collect();
     let mut records = Vec::<[u32; 52]>::new();
     let mut voxels = Vec::new();
+    let mut cpu = Vec::new();
     {
         for region in regions {
             let Some(cube) = indices.get(&region.probe) else {
@@ -914,10 +1018,24 @@ pub fn install_irradiance(
                 .map_or(center, |r| r.position);
             record[36..39].copy_from_slice(&origin.to_array().map(f32::to_bits));
             records.push(record);
+            // The constant band on the CPU for lit FXR particles (#324).
+            if enabled {
+                cpu.push(crate::fx_lighting::GiVolume {
+                    uv,
+                    min: center - extent,
+                    max: center + extent,
+                    dims: UVec3::from_array(dimensions),
+                    w_dims: UVec3::from_array(axis_dimensions[3]),
+                    w: coefficients[offsets[3] as usize..].to_vec(),
+                });
+            }
             voxels.extend(coefficients);
         }
     }
     let count = records.len();
+    app.insert_resource(crate::fx_lighting::IrradianceCpu {
+        volumes: cpu.into(),
+    });
     let atlas = irradiance_atlas(&mut records, &voxels)?;
     let mut data = vec![count as u32, u32::from(enabled), 0, 0];
     for record in &records {
@@ -1100,7 +1218,7 @@ fn probe_light(
 
 /// Spatial reflection probes fade per receiver, so crossing boxes never cuts the whole view.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)] // Independent Bevy system parameters.
-pub fn apply_probes(
+pub(crate) fn apply_probes(
     mut commands: Commands,
     mut probes: ResMut<MapProbes>,
     assets: Res<AssetServer>,
@@ -1216,14 +1334,146 @@ pub struct Sun;
 #[derive(Component)]
 pub struct FillLight;
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
 pub struct MapLighting {
+    /// The draw params shown: the resolved stack, or a blend toward it while a fade runs.
     pub gparam: Gparam,
     pub hour: f32,
     /// Light set id in force (from the collision under the focus), and the one last applied.
     pub light_set: i32,
     pub applied: Option<i32>,
     pub source: String,
+    /// A change of draw params still fading in (#52).
+    pub fade: Option<LightFade>,
+    /// Bumped whenever [`Self::gparam`] or [`Self::light_set`] changes through a fade, so users
+    /// keyed on their inputs read the blend again.
+    pub revision: u32,
+}
+
+impl MapLighting {
+    /// Moves from what is shown now to the draw params `to` (the current target when `None`) and
+    /// the row `row` over `seconds` of game time; at once when `seconds` is not positive.
+    ///
+    /// The collision `SceneGparam` transition time is the fade between the old and new layer
+    /// stacks (`1410a8110`, docs/LIGHTING.md). A change during a fade starts from the blend shown
+    /// at that moment, so nothing jumps.
+    pub fn fade_to(&mut self, to: Option<Gparam>, row: i32, seconds: f32) {
+        let to = match (to, self.fade.take()) {
+            (Some(to), _) => to,
+            (None, Some(fade)) => fade.to,
+            (None, None) => self.gparam.clone(),
+        };
+        let from_row = self.light_set;
+        self.light_set = row;
+        self.applied = None;
+        self.revision = self.revision.wrapping_add(1);
+        if seconds > 0. && !ablate("nofade") {
+            info!("lighting fade: row {from_row} -> {row} over {seconds} s");
+            let from = std::mem::take(&mut self.gparam);
+            self.gparam = sekiro_formats::gparam::blend(&from, from_row, &to, row, self.hour, 0.);
+            self.fade = Some(LightFade {
+                from,
+                from_row,
+                to,
+                elapsed: 0.,
+                seconds,
+            });
+        } else {
+            self.gparam = to;
+        }
+    }
+
+    /// The light set a surface is drawn with now: its own row (see [`own_light_set`]), or the
+    /// collision-selected row for `None`.
+    ///
+    /// A part's own row is a fixed record, so a doorway fade only blends it between the old and
+    /// new layer stacks. Only the collision row starts from the old row's values, which is what
+    /// characters see; a part authoring that same row does not (#67).
+    pub fn surface_light(&self, own: Option<i32>) -> LightSet {
+        let row = own.unwrap_or(self.light_set);
+        if let Some(fade) = self
+            .fade
+            .as_ref()
+            .filter(|f| own.is_some() && row == self.light_set && f.from_row != row)
+        {
+            let weight = fade.elapsed / fade.seconds;
+            let g =
+                sekiro_formats::gparam::blend(&fade.from, row, &fade.to, row, self.hour, weight);
+            return LightSet::from_gparam(&g, row, self.hour);
+        }
+        LightSet::from_gparam(&self.gparam, row, self.hour)
+    }
+
+    /// Moves a fade on by `seconds` of game time.
+    pub fn advance_fade(&mut self, seconds: f32) {
+        // Paused time holds the blend where it is, with nothing to rebuild.
+        let Some(fade) = self.fade.as_mut().filter(|_| seconds > 0.) else {
+            return;
+        };
+        fade.elapsed += seconds;
+        let weight = fade.elapsed / fade.seconds;
+        self.applied = None;
+        self.revision = self.revision.wrapping_add(1);
+        if weight >= 1. {
+            if let Some(fade) = self.fade.take() {
+                self.gparam = fade.to;
+            }
+        } else {
+            self.gparam = sekiro_formats::gparam::blend(
+                &fade.from,
+                fade.from_row,
+                &fade.to,
+                self.light_set,
+                self.hour,
+                weight,
+            );
+        }
+    }
+}
+
+/// A change of draw params in progress: from what was shown to the newly resolved stack.
+pub struct LightFade {
+    from: Gparam,
+    from_row: i32,
+    to: Gparam,
+    elapsed: f32,
+    seconds: f32,
+}
+
+/// Fade time used when a collision leaves its `SceneGparam` transition time unset (negative, as
+/// most Outskirts collisions do). The engine default was not traced; the 1 s of the interior
+/// thresholds is assumed (inferred). An authored 0 switches at once.
+pub const DEFAULT_FADE_SECONDS: f32 = 1.;
+
+/// Fade time for a collision's authored `SceneGparam` transition time.
+pub fn fade_seconds(transition: f32) -> f32 {
+    if transition < 0. {
+        DEFAULT_FADE_SECONDS
+    } else {
+        transition
+    }
+}
+
+/// Makes every lighting change switch at once: the map sweep and render gate jump the camera
+/// between views with time held, so a doorway fade there would never finish.
+#[derive(Resource)]
+pub struct InstantLighting;
+
+/// Moves the draw-param fade on each frame, before anything reads the lighting.
+pub fn advance_lighting_fade(
+    time: Res<Time>,
+    instant: Option<Res<InstantLighting>>,
+    mut lighting: ResMut<MapLighting>,
+) {
+    if lighting.fade.is_some() {
+        let _timer = crate::perf_log::SystemTimer::start("advance_lighting_fade");
+        let seconds = if instant.is_some() {
+            f32::INFINITY
+        } else {
+            time.delta_secs()
+        };
+        lighting.advance_fade(seconds);
+    }
 }
 
 /// One light set at one time of day, in Bevy terms.
@@ -1471,7 +1721,8 @@ pub fn apply_lighting(
             lighting.light_set, lighting.source
         );
     }
-    if lighting.applied != Some(lighting.light_set) {
+    // Logged once a fade settles, not on every blended frame.
+    if lighting.fade.is_none() {
         info!(
             "light set {} at {:.1} h from {}: {set:?}",
             lighting.light_set, lighting.hour, lighting.source
@@ -1751,28 +2002,27 @@ mod probe_tests {
         };
         let msb = sekiro_formats::msb::parse(&msb).unwrap();
         let g = sekiro_formats::gparam::parse(&gparam).unwrap();
-        assert_eq!(part_light_set(100, false), MAP_PART_LIGHT_SET);
-        let (mut own, mut scene) = (0, 0);
+        let mut rows = std::collections::BTreeMap::<i32, usize>::new();
         for p in &msb.parts {
-            if !matches!(
+            if matches!(
                 p.kind,
                 sekiro_formats::msb::PartKind::MapPiece | sekiro_formats::msb::PartKind::Object
             ) {
-                continue;
-            }
-            let id = p.gparam.map_or(-1, |g| g[0]);
-            if part_follows_scene(id) {
-                scene += 1;
-            } else {
-                assert_eq!(id, MAP_PART_LIGHT_SET, "{}", p.name);
-                own += 1;
+                let own = own_light_set(Some(p.gparam.map_or(-1, |g| g[0])));
+                *rows
+                    .entry(own.expect("map parts author a light set"))
+                    .or_default() += 1;
             }
         }
-        assert!(own > 5_000 && scene <= 4, "own {own}, scene {scene}");
+        // Nearly every part authors row 0; two author 100 and two 110 (#67).
+        assert!(rows[&0] > 5_000, "{rows:?}");
+        assert_eq!((rows.len(), rows[&100], rows[&110]), (3, 2, 2), "{rows:?}");
+        assert_eq!(own_light_set(Some(-1)), None);
+        assert_eq!(own_light_set(None), None);
         // Hour 6 outside the shack: the collision row 100 carries bright local lights, the map
         // parts' row 0 authors them with W 0 (#30).
-        let part = LightSet::from_gparam(&g, part_light_set(100, false), 6.);
-        let collision = LightSet::from_gparam(&g, part_light_set(100, true), 6.);
+        let part = LightSet::from_gparam(&g, 0, 6.);
+        let collision = LightSet::from_gparam(&g, 100, 6.);
         for slot in [7, 10] {
             assert_eq!(part.direct[slot].xyz(), Vec3::ZERO, "slot {slot}");
         }
@@ -1947,6 +2197,8 @@ mod probe_tests {
             light_set: 0,
             applied: None,
             source: "fixture".into(),
+            fade: None,
+            revision: 0,
         })
         .insert_resource(MapPostEffects {
             luts: [(30, lut)].into(),
@@ -1993,6 +2245,8 @@ mod probe_tests {
             light_set: 100,
             applied: None,
             source: library.initial.source.clone(),
+            fade: None,
+            revision: 0,
         })
         .insert_resource(library)
         .init_resource::<MapEventScene>()
@@ -2001,7 +2255,7 @@ mod probe_tests {
         let camera = app.world_mut().spawn(Camera3d::default()).id();
         let set_overlays = |app: &mut App, overlays: [i8; 4]| {
             let mut selection = app.world_mut().resource_mut::<LightingSelection>();
-            LightingSelection::set_overlays(&mut selection, overlays);
+            LightingSelection::set_overlays(&mut selection, overlays, 0.);
             app.update();
         };
         let post = |app: &App| {
@@ -2035,6 +2289,123 @@ mod probe_tests {
         assert_eq!(plain, expected(&app), "stale post after the overlay change");
         set_overlays(&mut app, [-1, 8, -1, -1]);
         assert_eq!(post(&app).0, overlaid);
+    }
+
+    /// Stepping out of the Sculptor's hall (h022400: row 110, overlay 1; porch h022500: row 100,
+    /// overlays 1 and 5, both authoring a 1 s transition) fades the post and the scene light set
+    /// over that second instead of switching in one frame (#52).
+    #[test]
+    fn doorway_change_fades_over_the_collision_transition_time() {
+        use crate::lighting_selection::{LightingSelection, MapEventScene, select, sync_events};
+        let cache = sekiro_sim::cache::root();
+        let map = "m11_00_00_00";
+        let selected = select(&cache, map, None, None).unwrap();
+        let library = LightingSelection::load(&cache, map, selected, false).unwrap();
+        let hour = library.initial.hour;
+        let mut app = App::new();
+        app.insert_resource(MapLighting {
+            hour,
+            light_set: 110,
+            source: library.initial.source.clone(),
+            ..default()
+        })
+        .insert_resource(library)
+        .init_resource::<Time>()
+        .init_resource::<MapEventScene>()
+        .init_resource::<MapPostEffects>()
+        .add_systems(
+            Update,
+            (sync_events, advance_lighting_fade, apply_post_effects).chain(),
+        );
+        let camera = app.world_mut().spawn(Camera3d::default()).id();
+        let step = |app: &mut App, seconds: f32| {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(seconds));
+            app.update();
+            let exposure = app
+                .world()
+                .entity(camera)
+                .get::<tonemap::GamePost>()
+                .unwrap()
+                .exposure
+                .x;
+            let lighting = app.world().resource::<MapLighting>();
+            let sun = LightSet::from_gparam(&lighting.gparam, lighting.light_set, hour).sun_lux;
+            (exposure, sun)
+        };
+        let enter = |app: &mut App, row: i32, overlays: [i8; 4]| {
+            let mut selection = app.world_mut().resource_mut::<LightingSelection>();
+            LightingSelection::set_overlays(&mut selection, overlays, 1.);
+            let mut lighting = app.world_mut().resource_mut::<MapLighting>();
+            if lighting.light_set != row {
+                lighting.fade_to(None, row, 1.);
+            }
+        };
+        // The first selection at load switches at once.
+        enter(&mut app, 110, [1, -1, -1, -1]);
+        let inside = step(&mut app, 0.);
+        assert_eq!(step(&mut app, 2.), inside, "load selection faded");
+        enter(&mut app, 100, [1, 5, -1, -1]);
+        let first = step(&mut app, 0.);
+        let half = step(&mut app, 0.5);
+        let outside = step(&mut app, 0.6);
+        assert!(app.world().resource::<MapLighting>().fade.is_none());
+        assert_ne!(
+            inside.0, outside.0,
+            "the porch overlay authors another exposure"
+        );
+        assert_ne!(inside.1, outside.1, "row 100 authors another sun");
+        assert_eq!(first, inside, "the step out showed the porch at once");
+        for (i, mid) in [half.0, half.1].into_iter().enumerate() {
+            let (a, b) = [(inside.0, outside.0), (inside.1, outside.1)][i];
+            let (lo, hi) = (a.min(b), a.max(b));
+            assert!(
+                lo < mid && mid < hi,
+                "value {i} at half time: {mid} not in ({lo}, {hi})"
+            );
+        }
+        // Held time holds the blend without rebuilding; a sweep's jump switches at once.
+        enter(&mut app, 110, [1, -1, -1, -1]);
+        step(&mut app, 0.);
+        let revision = app.world().resource::<MapLighting>().revision;
+        step(&mut app, 0.);
+        assert_eq!(
+            app.world().resource::<MapLighting>().revision,
+            revision,
+            "held time rebuilt the lighting"
+        );
+        app.insert_resource(InstantLighting);
+        assert_eq!(step(&mut app, 0.), inside, "a sweep jump faded");
+    }
+    /// Walking from a row-100 collision onto a row-110 one, characters fade from the row-100
+    /// sun; parts keep their own records, including the part authoring 110 itself (#67).
+    #[test]
+    fn parts_keep_their_own_row_through_a_collision_row_fade() {
+        let g = sun_rows(&[(0, 1.), (100, 2.), (110, 3.)]);
+        let mut lighting = MapLighting {
+            gparam: g.clone(),
+            hour: 12.,
+            light_set: 100,
+            ..default()
+        };
+        let sun = |l: &MapLighting, own| l.surface_light(own).direct[1];
+        let row = |id| LightSet::from_gparam(&g, id, 12.).direct[1];
+        lighting.fade_to(None, 110, 1.);
+        assert_eq!(
+            sun(&lighting, None),
+            row(100),
+            "characters start from the old row"
+        );
+        for id in [0, 100, 110] {
+            assert_eq!(sun(&lighting, Some(id)), row(id), "row {id}");
+        }
+        lighting.advance_fade(0.5);
+        assert_ne!(sun(&lighting, None), row(110));
+        assert_eq!(sun(&lighting, Some(110)), row(110));
+        lighting.advance_fade(0.6);
+        assert!(lighting.fade.is_none());
+        assert_eq!(sun(&lighting, None), row(110));
     }
     #[test]
     fn recovered_post_preserves_authored_bounds_and_disables_stages() {

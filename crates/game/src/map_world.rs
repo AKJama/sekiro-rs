@@ -30,7 +30,7 @@ pub(crate) struct ArenaMap;
 #[derive(Component)]
 pub(crate) struct AuthoredNoShadow;
 
-pub(crate) fn enabled(id: &str) -> bool {
+pub fn enabled(id: &str) -> bool {
     ASHINA.contains(&id)
 }
 
@@ -175,6 +175,31 @@ struct Surface {
     backread: Mask,
     /// The player stands on this part (`sekiro_sim::hit_filter::player_collides`).
     player: bool,
+    lighting: Option<CollisionLighting>,
+}
+
+/// A collision part's lighting configuration, read from its layout row once at load: looking
+/// the row up among the block's thousands of parts at each part change cost 3 to 9 ms, and
+/// 73 ms under memory pressure (#311).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CollisionLighting {
+    /// MSB GparamConfig ids (light, fog, scattering, env map), -1 when absent.
+    pub(crate) gparam: [i32; 4],
+    /// `SceneGparam` overlay layers ([`crate::lighting_selection::scene_overlays`]).
+    pub(crate) overlays: [i8; 4],
+    /// `SceneGparam` transition time, -1 when absent.
+    pub(crate) transition: f32,
+}
+
+impl CollisionLighting {
+    /// The row's configuration, when it authors a GparamConfig.
+    pub(crate) fn from_row(row: &Value) -> Option<Self> {
+        row["gparam"].is_array().then(|| Self {
+            gparam: super::gparam_config(row),
+            overlays: crate::lighting_selection::scene_overlays(&row["scene_gparam"]),
+            transition: super::scene_transition(&row["scene_gparam"]),
+        })
+    }
 }
 
 /// How far above a player-collidable part Wolf's feet may be and still stand on it. A
@@ -194,6 +219,8 @@ pub(crate) struct MapWorld {
     pub(crate) blocks: BTreeMap<String, Block>,
     pub(crate) primary: String,
     pub(crate) selected: Option<(String, String)>,
+    /// The lighting configuration of [`Self::selected`].
+    pub(crate) selected_lighting: Option<CollisionLighting>,
     /// The collision part (block, index into its surfaces) the player last stood on, and
     /// whether he really stood on it rather than it standing in before his first landing.
     standing: Option<(String, usize)>,
@@ -388,13 +415,13 @@ fn neighbourhood(cache: &Path) -> Result<BTreeMap<String, Value>> {
 
 /// Whether `id` plays as the connected world of its neighbouring blocks rather than alone
 /// (`--no-connected-blocks`).
-pub(crate) fn connects(id: &str) -> bool {
+pub fn connects(id: &str) -> bool {
     enabled(id) && !std::env::args().any(|a| a == "--no-connected-blocks")
 }
 
 /// The blocks the play world's collision holds for `id`, with their layouts: the connected
 /// neighbourhood when `id` [`connects`], else `id` alone.
-pub(crate) fn play_blocks(cache: &Path, id: &str) -> Result<BTreeMap<String, Value>> {
+pub fn play_blocks(cache: &Path, id: &str) -> Result<BTreeMap<String, Value>> {
     if connects(id) {
         neighbourhood(cache)
     } else {
@@ -405,6 +432,84 @@ pub(crate) fn play_blocks(cache: &Path, id: &str) -> Result<BTreeMap<String, Val
     }
 }
 
+/// The parts of each of `layouts`' blocks that `story` switches off, to build the foot IK
+/// ground ([`foot_ik_ground`]) away from the story.
+pub(crate) fn story_off_parts(
+    layouts: &BTreeMap<String, Value>,
+    story: &super::story::MapStory,
+) -> BTreeMap<String, BTreeSet<String>> {
+    layouts
+        .iter()
+        .map(|(block, layout)| {
+            let story = story.maps.get(block);
+            let off = layout["collisions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row["name"].as_str())
+                .filter(|n| story.is_some_and(|s| s.switched_off(n)))
+                .map(str::to_string)
+                .collect();
+            (block.clone(), off)
+        })
+        .collect()
+}
+
+/// The ground Wolf's feet meet (#276): each block's high-resolution `h` collision
+/// (`collision.bin`), which foot IK rays meet in the exe while the capsule meets `l`
+/// (`docs/HIT-FILTERS.md`), without the parts `off` names and the helper parts the player does
+/// not collide with ([`sekiro_sim::hit_filter::strip_helpers`]), read in place from the cache
+/// ([`crate::foot_ik::BlockFloors`]).
+pub(crate) fn foot_ik_ground(
+    cache: &Path,
+    layouts: &BTreeMap<String, Value>,
+    off: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<crate::foot_ik::Floors> {
+    let mut floors = crate::foot_ik::Floors::default();
+    for (block, layout) in layouts {
+        let path = cache
+            .join("maps")
+            .join(block)
+            .join(sekiro_sim::lo_collision::HIGH_FILE);
+        if !path.is_file() {
+            continue;
+        }
+        let off = off.get(block);
+        let mut skip: Vec<std::ops::Range<u32>> = layout["collisions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| {
+                let hidden = row["name"]
+                    .as_str()
+                    .is_some_and(|n| off.is_some_and(|o| o.contains(n)));
+                let helper = sekiro_sim::hit_filter::row_filter(row).is_some_and(|f| {
+                    f == sekiro_sim::hit_filter::SWIM_FILTER
+                        || !sekiro_sim::hit_filter::player_collides(f)
+                });
+                hidden || helper
+            })
+            .filter_map(|row| {
+                let first = u32::try_from(row["triangles"][0].as_u64()?).ok()?;
+                let count = u32::try_from(row["triangles"][1].as_u64()?).ok()?;
+                Some(first..first.saturating_add(count))
+            })
+            .collect();
+        skip.sort_unstable_by_key(|r| r.start);
+        let mut merged: Vec<std::ops::Range<u32>> = Vec::with_capacity(skip.len());
+        for r in skip {
+            match merged.last_mut() {
+                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+                _ => merged.push(r),
+            }
+        }
+        floors
+            .blocks
+            .push(crate::foot_ik::BlockFloors::open(&path, merged)?);
+    }
+    Ok(floors)
+}
+
 /// Physics bootstrap uses the same bounded block inventory as rendering ([`play_blocks`]).
 /// Collision/group records remain separate in MapWorld; only the broad-phase query
 /// mesh is concatenated, without adding MapOffset or translating any vertex.
@@ -413,7 +518,7 @@ pub(crate) fn play_blocks(cache: &Path, id: &str) -> Result<BTreeMap<String, Val
 /// Collision parts and placed objects the block's `story` switches off are left out.
 /// Helper parts the player does not collide with (`sekiro_sim::hit_filter`) leave the
 /// walkable mesh and join the world as camera-only triangles or event walls.
-pub(crate) fn collision_world(
+pub fn collision_world(
     cache: &Path,
     layouts: &BTreeMap<String, Value>,
     story: &super::story::MapStory,
@@ -567,6 +672,7 @@ impl MapWorld {
                     // Rows without a hit filter are ordinary map collision.
                     player: sekiro_sim::hit_filter::row_filter(row)
                         .is_none_or(sekiro_sim::hit_filter::player_collides),
+                    lighting: CollisionLighting::from_row(row),
                 });
             }
             let block_prefix = if id == primary {
@@ -661,6 +767,7 @@ impl MapWorld {
             blocks,
             primary: primary.to_string(),
             selected: None,
+            selected_lighting: None,
             standing: None,
             stood: false,
             last_feet: None,
@@ -795,6 +902,7 @@ impl MapWorld {
         let mut contributions = Vec::new();
         let mut participating = BTreeMap::<String, BTreeSet<String>>::new();
         self.selected = None;
+        self.selected_lighting = None;
         for (id, index) in sources {
             let block = &self.blocks[id];
             let surface = &block.collisions[*index];
@@ -804,6 +912,7 @@ impl MapWorld {
                 .insert(surface.name.clone());
             if self.selected.is_none() {
                 self.selected = Some((id.clone(), surface.name.clone()));
+                self.selected_lighting = surface.lighting;
             }
             contributions.push((id.clone(), surface.demand, surface.backread));
             for row in block.json["connections"].as_array().into_iter().flatten() {
@@ -1135,13 +1244,11 @@ pub(crate) fn spawn(
                     part_index: row["part_index"].as_u64().unwrap_or(0) as usize,
                 },
                 super::DrawGroups(draw),
+                super::part_light_set(row),
                 transform,
                 Visibility::Hidden,
             ))
             .id();
-        if super::follows_scene_light(row) {
-            commands.entity(root).insert(super::FollowsSceneLight);
-        }
         if row["entity_data"]["is_shadow_src"].as_bool() == Some(false) {
             commands.entity(root).insert(AuthoredNoShadow);
         }
@@ -1951,6 +2058,7 @@ mod tests {
                 demand: [bit, 0, 0, 0, 0, 0, 0, 0],
                 backread: [32, 0, 0, 0, 0, 0, 0, 0],
                 player: true,
+                lighting: None,
             }];
             block.json = json!({"connections":[]});
         }
@@ -2036,6 +2144,18 @@ mod tests {
         // Normal ground: the ledge's own part, and a jump's apex keeps it.
         assert!(world.stand(ledge, true, None));
         assert_eq!(world.selected, ledge_part);
+        // The selection carries the part's lighting, parsed at load (#311).
+        let ledge_row = world.blocks[ASHINA[0]].json["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "h023300")
+            .unwrap();
+        assert!(world.selected_lighting.is_some());
+        assert_eq!(
+            world.selected_lighting,
+            CollisionLighting::from_row(ledge_row)
+        );
         let ledge_mask = world.blocks[ASHINA[0]].normal;
         assert_ne!(ledge_mask, [0; 8]);
         assert!(!world.stand(ledge + Vec3::Y * 1.5, false, None));
@@ -2443,6 +2563,11 @@ mod tests {
         // Inside h003401's footprint, 5.7 m above the courtyard: the floor is the ground.
         let floor = world.floor(-212.0, -1.0, -20.0).expect("courtyard ground");
         assert!((floor + 40.5).abs() < 0.3, "floor at {floor}");
+        // #261: the play world remembers the objects the story switches off, with their hooks,
+        // so the wire does not offer the hook on o115720_0000 (group 1106610) in open sky.
+        assert!(stories.maps[ASHINA[0]].switched_off("o115720_0000"));
+        assert!(world.object_off(ASHINA[0], "o115720_0000"));
+        assert!(!world.object_off(ASHINA[0], "o002500_0005"));
     }
 
     /// The live play check's own spawns (`tests/it/live_play.rs`: the grapple ledge and the
@@ -2565,5 +2690,114 @@ mod tests {
             w.most, w.backwards, w.kink
         );
         assert!(w.most > 0.1 && w.kink > 0.1, "h's treads are steps");
+    }
+
+    /// #276: on the Stairway idol platform (start 3) the `l` floor is one flat slab at the rim
+    /// (-48.026), while `h` and the drawn ground dip into craters up to 0.22 m below it. Wolf's
+    /// body stands on the slab; with foot IK on the `h` floors each idle foot's sole ends within
+    /// 2 cm of the `h` ground under it at the crater points, where without it a sole floats more
+    /// than 10 cm above the ground at some point.
+    #[test]
+    fn foot_ik_puts_the_feet_on_the_idol_platform_craters() {
+        let Some(play) = wolf_world() else {
+            return;
+        };
+        let off = story_off_parts(&play.blocks, &play.stories);
+        let floors = foot_ik_ground(&play.cache, &play.blocks, &off).unwrap();
+        let start = Vec3::new(-197.4507, -48.15, 150.7216);
+        let tile = crate::foot_ik::tile_of(start.x, start.z);
+        let h = floors.world_around(tile);
+        let ground =
+            crate::foot_ik::FootGround::fixed(floors.world_around(tile), play.world.clone());
+        let mut library = crate::character::AnimLibrary::load(&play.cache, "c0000").unwrap();
+        let skeleton = library.skeleton.clone();
+        let idle = library.clip("a000_000000").unwrap();
+        let model = skeleton.model_space(&idle.sample(0.0, &skeleton));
+        let legs = crate::foot_ik::legs(&skeleton).unwrap();
+        // The mapped floors are the floors of the decoded mesh, hidden and helper parts removed.
+        let block = "m11_00_00_00";
+        let bytes =
+            std::fs::read(play.cache.join("maps").join(block).join("collision.bin")).unwrap();
+        let mut mesh = CollisionMesh::from_bytes(&bytes).unwrap();
+        let layout = &play.blocks[block];
+        sekiro_sim::arenas_a::remove_hidden_collision(&mut mesh, layout, |n| {
+            off.get(block).is_some_and(|o| o.contains(n))
+        });
+        sekiro_sim::hit_filter::strip_helpers(&mut mesh, layout);
+        let lo = Vec2::new(tile.0 as f32 - 1.0, tile.1 as f32 - 1.0) * crate::foot_ik::TILE;
+        let hi = lo + 3.0 * crate::foot_ik::TILE;
+        let decoded = mesh
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| t.map(|i| Vec3::from(mesh.vertices[i as usize])))
+            .filter(|&[a, b, c]| (b - a).cross(c - a).normalize_or_zero().y.abs() >= 0.3)
+            .filter(|t| {
+                let min = t.iter().copied().reduce(Vec3::min).unwrap();
+                let max = t.iter().copied().reduce(Vec3::max).unwrap();
+                max.x >= lo.x && max.z >= lo.y && min.x < hi.x && min.z < hi.y
+            })
+            .count();
+        let mut mapped = CollisionMesh::default();
+        floors.blocks[0].floors_in(
+            (tile.0 - 1, tile.1 - 1),
+            (tile.0 + 1, tile.1 + 1),
+            &mut mapped,
+        );
+        assert_eq!(mapped.triangle_count(), decoded);
+        let mut most_float = 0.0_f32;
+        for (dx, dz) in [
+            (-3.0, -4.0),
+            (3.0, -1.0),
+            (2.0, 0.0),
+            (-3.0, -3.0),
+            (1.0, -2.0),
+        ] {
+            for yaw in [0.0_f32, 1.6, -2.4] {
+                let (x, z) = (start.x + dx, start.z + dz);
+                let feet = play.world.floor(x, z, start.y + 1.0).unwrap();
+                assert!((feet + 48.026).abs() < 0.01, "l floor {feet} at {dx},{dz}");
+                let world = Mat4::from_rotation_translation(
+                    Quat::from_rotation_y(yaw),
+                    Vec3::new(x, feet, z),
+                );
+                let mut ik = crate::foot_ik::FootIk {
+                    enabled: true,
+                    ..Default::default()
+                };
+                let mut posed = model.clone();
+                for _ in 0..90 {
+                    posed = model.clone();
+                    crate::foot_ik::solve(
+                        &skeleton,
+                        &legs,
+                        &mut posed,
+                        world,
+                        &mut ik,
+                        1.0 / 60.0,
+                        |x, z, top| ground.height(x, z, top),
+                    );
+                }
+                for leg in &legs {
+                    // The idle ankle's height over the feet, standing on flat ground.
+                    let lift = model[leg.ankle].w_axis.y;
+                    let before = world.transform_point3(model[leg.ankle].w_axis.truncate());
+                    let after = world.transform_point3(posed[leg.ankle].w_axis.truncate());
+                    let under = h.floor(after.x, after.z, after.y).unwrap();
+                    most_float = most_float.max(before.y - lift - under);
+                    let sole = after.y - lift;
+                    assert!(
+                        (sole - under).abs() < 0.02,
+                        "{dx},{dz} yaw {yaw}: sole {sole:.3} over h {under:.3} (drop {:.3})",
+                        ik.drop
+                    );
+                }
+            }
+        }
+        assert!(
+            most_float > 0.1,
+            "without IK a sole floats {most_float:.3} m at most"
+        );
     }
 }

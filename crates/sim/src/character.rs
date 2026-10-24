@@ -1060,6 +1060,15 @@ impl Character {
                 self.motion_blend = None;
             }
         }
+        // The floor under the feet gives its SpEffect (HitMaterialSpecialSettingParam) for as long
+        // as its endurance after the last tick on it, into the timed store `has_sp_effect` reads.
+        if let Some((id, seconds)) = self
+            .body
+            .standing_material(self.ground.as_ref())
+            .and_then(|m| self.tae.floor_effect(m, dt))
+        {
+            self.tae_runtime.keep_timed(id, seconds);
+        }
         let tae = &self.tae_runtime.frame;
         // TAE 760: lengthen or shorten the attack's travel so it arrives at its target.
         let target = self.attack_target();
@@ -1113,6 +1122,9 @@ impl Character {
             ignore_walls: self.throw_ignore_walls,
             water_mode: self.behavior.env.water_mode.get(),
             fall_assist: self.behavior.env.fall_assist.get(),
+            ride_walls: self
+                .tae_runtime
+                .has_timed(crate::hit_filter::RIDING_SP_EFFECT),
             stick: if self.kind == ControlKind::Player {
                 self.input
                     .stick_world_yaw()
@@ -1322,6 +1334,18 @@ impl Character {
 
     pub fn state_name(&self) -> &str {
         self.behavior.runtime.main_state_name()
+    }
+
+    /// Whether the drawn feet may follow the ground with foot IK (#276): standing on it, not
+    /// swimming, perched on an ornament, flying on the grappling hook or docked to a ledge or
+    /// wall, the states in which the game's `hkbFootIkControlsModifier` is not on the ground.
+    pub fn foot_ik_allowed(&self) -> bool {
+        self.body.grounded
+            && !self.behavior.env.in_water
+            && self.behavior.env.water_mode.get().is_none()
+            && self.wire.perch.is_none()
+            && self.wire.active.is_none()
+            && self.docking.active.is_none()
     }
 
     /// Steps without input until the character stands idle (`StandIdle` for the player, an

@@ -25,7 +25,7 @@ use sekiro_formats::gparam::Gparam;
 #[derive(Resource, Default)]
 pub(crate) struct FogSelection(pub i32);
 
-#[derive(Component, Clone, ExtractComponent, ShaderType, Debug, PartialEq)]
+#[derive(Component, Clone, Default, ExtractComponent, ShaderType, Debug, PartialEq)]
 #[extract_app(bevy::render::RenderApp)]
 pub struct GameFog {
     // fixed density, height coefficient, height density, affine height offset.
@@ -46,23 +46,6 @@ pub struct GameFog {
     background: [Vec4; 16],
     // Native scene radiance to the camera's HDR colour space.
     radiance_scale: Vec4,
-}
-
-/// Only retire depth sampling when this effect introduced the usage bit.
-#[derive(Component)]
-struct FogDepthSampling;
-
-fn release_depth_sampling(
-    event: On<Remove<GameFog>>,
-    mut commands: Commands,
-    mut cameras: Query<&mut Camera3d, With<FogDepthSampling>>,
-) {
-    if let Ok(mut camera) = cameras.get_mut(event.entity) {
-        let mut depth = TextureUsages::from(camera.depth_texture_usages);
-        depth.remove(TextureUsages::TEXTURE_BINDING);
-        camera.depth_texture_usages = depth.into();
-        commands.entity(event.entity).remove::<FogDepthSampling>();
-    }
 }
 
 #[cfg(test)]
@@ -276,6 +259,8 @@ mod tests {
             light_set: 0,
             applied: None,
             source: String::new(),
+            fade: None,
+            revision: 0,
         })
         .init_resource::<FogSelection>()
         .init_resource::<Assets<Mesh>>()
@@ -544,10 +529,15 @@ mod tests {
             light_set: 0,
             applied: None,
             source: String::new(),
+            fade: None,
+            revision: 0,
         })
         .init_resource::<FogSelection>()
         .add_systems(Update, configure)
-        .add_observer(release_depth_sampling);
+        .add_systems(
+            PostUpdate,
+            super::super::depth_sampling::sync_depth_sampling,
+        );
         let first = app
             .world_mut()
             .spawn((Camera3d::default(), Msaa::Sample4))
@@ -669,10 +659,7 @@ mod tests {
 impl GameFog {
     pub fn from_gparam(g: &Gparam, id: i32, hour: f32, sun: Vec3) -> Option<Self> {
         let get = |name: &str, fallback: f32| {
-            g.param("VolumetricFog", name)
-                .and_then(|p| p.at(id, hour))
-                .and_then(|v| v.first().copied())
-                .filter(|v| v.is_finite())
+            g.f32_at("VolumetricFog", name, id, hour)
                 .unwrap_or(fallback)
         };
         // Renderer enable and analytical continuation are independent discrete switches.
@@ -1025,7 +1012,6 @@ impl Plugin for FogPlugin {
             ExtractComponentPlugin::<GameFog>::default(),
             UniformComponentPlugin::<GameFog>::default(),
         ))
-        .add_observer(release_depth_sampling)
         .add_systems(Update, configure.after(super::apply_lighting))
         .add_systems(PostUpdate, update_background);
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
@@ -1040,24 +1026,36 @@ impl Plugin for FogPlugin {
     }
 }
 
+/// Light set, hour, fog id, gparam source and lighting revision of the last configure.
+type ConfigureKey = (i32, f32, i32, String, u32);
+
 fn configure(
     mut commands: Commands,
     lighting: Res<super::MapLighting>,
-    cameras: Query<(Entity, &Camera3d)>,
-    mut last: Local<Option<(i32, f32, i32, String)>>,
+    cameras: Query<Entity, With<Camera3d>>,
+    mut last: Local<Option<ConfigureKey>>,
     added: Query<(), Added<Camera3d>>,
     selection: Res<FogSelection>,
     mut banks: Local<FogBanks>,
 ) {
     let key = (lighting.light_set, lighting.hour);
-    let unchanged = last.as_ref().is_some_and(|(set, hour, fog, source)| {
-        (*set, *hour, *fog) == (key.0, key.1, selection.0) && source == &lighting.source
-    });
+    let unchanged = last
+        .as_ref()
+        .is_some_and(|(set, hour, fog, source, revision)| {
+            (*set, *hour, *fog, *revision) == (key.0, key.1, selection.0, lighting.revision)
+                && source == &lighting.source
+        });
     if unchanged && added.is_empty() {
         return;
     }
     if !unchanged {
-        *last = Some((key.0, key.1, selection.0, lighting.source.clone()));
+        *last = Some((
+            key.0,
+            key.1,
+            selection.0,
+            lighting.source.clone(),
+            lighting.revision,
+        ));
     }
     // Preserve the independent MSB FogParamID. No separate Fog formula was recovered.
     // Inspect selected authored rows rather than silently aliasing this ID to LightSetID.
@@ -1068,28 +1066,23 @@ fn configure(
         .filter(|g| g.name.contains("Fog") && !g.name.contains("VolumetricFog"))
         .flat_map(|g| g.params.iter().map(|p| (&p.name, p.at(selection.0, key.1))))
         .collect();
-    info!(
-        "MSB FogParamID {}: separate Fog rows {legacy:?}",
-        selection.0
-    );
+    // Logged once a lighting fade settles, not on every blended frame.
+    let settled = lighting.fade.is_none();
+    if settled {
+        info!(
+            "MSB FogParamID {}: separate Fog rows {legacy:?}",
+            selection.0
+        );
+    }
     let direction = banks.direction(&lighting.gparam, &lighting.source, key.0, key.1);
     let value = (!std::env::args().any(|a| a == "--no-fog"))
         .then(|| GameFog::from_gparam(&lighting.gparam, key.0, key.1, direction))
         .flatten();
-    info!("shader fog: {value:?}");
-    for (entity, camera) in &cameras {
-        let mut depth = TextureUsages::from(camera.depth_texture_usages);
-        if value.is_some() && !depth.contains(TextureUsages::TEXTURE_BINDING) {
-            depth.insert(TextureUsages::TEXTURE_BINDING);
-            commands.entity(entity).insert(FogDepthSampling);
-        }
-        // Only new cameras need this; re-inserting Camera3d at every LightSet change (#15)
-        // marked the view changed and rebuilt its depth texture.
-        if TextureUsages::from(camera.depth_texture_usages) != depth {
-            let mut camera = camera.clone();
-            camera.depth_texture_usages = depth.into();
-            commands.entity(entity).insert(camera);
-        }
+    if settled {
+        info!("shader fog: {value:?}");
+    }
+    // The depth the pass samples is switched on and off by `depth_sampling` for all readers.
+    for entity in &cameras {
         if let Some(value) = &value {
             commands.entity(entity).insert(value.clone());
         } else {
@@ -1163,7 +1156,7 @@ fn update_background(
 }
 
 #[derive(Resource)]
-struct FogPipeline(Vec<Option<FogVariant>>);
+pub(crate) struct FogPipeline(Vec<Option<FogVariant>>);
 struct FogVariant {
     layout: BindGroupLayoutDescriptor,
     pipelines: Vec<CachedRenderPipelineId>,
@@ -1266,7 +1259,7 @@ fn init_pipeline(
         .collect();
     commands.insert_resource(FogPipeline(variants));
 }
-fn fog(
+pub(crate) fn fog(
     view: ViewQuery<(
         &ViewTarget,
         &ViewDepthStencilTexture,

@@ -26,15 +26,19 @@ use bevy::{
 use sekiro_sim::duel::{Duel, DuelReport};
 
 use crate::fxr_tree::{
-    Action, Config, Field, FxrLib, NodeInst, Rnd, frame_uvs, grow_trails, int, make_node,
+    Action, Config, Field, FxrLib, NodeInst, Rnd, frame_uvs, grow_trails, int, is_lit, make_node,
     particle_color, prop, scalar, step_node, subdivide, view_fade,
 };
 
 #[path = "fxr_stream.rs"]
 mod stream;
+#[path = "fxr_warm.rs"]
+mod warm;
 
 /// Live effects and particles are bounded so a runaway effect cannot sink the frame.
 const EFFECT_CAP: usize = 192;
+/// Warmed textures added to the image assets per frame.
+const WARM_UPLOADS: usize = 4;
 const PARTICLE_CAP: usize = 8000;
 /// An effect with no end is stopped after this long, and dropped after [`EFFECT_DROP`].
 const EFFECT_STOP: f32 = 20.0;
@@ -118,6 +122,8 @@ struct Effect {
     root: Option<NodeInst>,
     age: f32,
     asleep: bool,
+    /// A map effect to run to its steady state when its tree is made ([`FxrPlayer::map_effect_primed`]).
+    prime: bool,
 }
 
 /// A stain a hit asks for: DecalParam row, contact point, blow direction on the floor plane.
@@ -145,6 +151,12 @@ pub struct FxrPlayer {
     preview: Option<i32>,
     steps: usize,
     cache: PathBuf,
+    /// The background warm-up of the fight's effects, while it runs.
+    warm: Option<std::sync::Mutex<std::sync::mpsc::Receiver<warm::Warmed>>>,
+    /// The characters (player and enemy chr ids) the last warm-up was for.
+    warmed_for: [String; 2],
+    /// Warmed textures not yet added to the image assets.
+    ready_images: HashMap<i64, Image>,
 }
 
 impl FxrPlayer {
@@ -197,6 +209,9 @@ impl FxrPlayer {
                 .and_then(|a| a[1].parse().ok()),
             steps: 0,
             cache,
+            warm: None,
+            warmed_for: Default::default(),
+            ready_images: HashMap::new(),
         }
     }
 
@@ -230,12 +245,72 @@ impl FxrPlayer {
         )
     }
 
-    /// Loads the hit tables (effects, stains) for this fight's NPC when they are not loaded yet.
+    /// Loads the hit tables (effects, stains) for this fight's NPC when they are not loaded yet,
+    /// and warms the effects the fighters' timelines can spawn.
     pub(crate) fn ensure_tables(&mut self, duel: &Duel) {
-        if self.enabled && (self.hit_fx.is_none() || self.npc_param != duel.spec.npc_param) {
+        if !self.enabled {
+            return;
+        }
+        if self.hit_fx.is_none() || self.npc_param != duel.spec.npc_param {
             self.npc_param = duel.spec.npc_param;
             self.hit_fx =
                 sekiro_sim::hit_fx::HitFx::load_from_cache(&self.cache, duel.spec.npc_param);
+        }
+        let chrs = [&duel.player.chr, &duel.enemy.chr];
+        if chrs != [&self.warmed_for[0], &self.warmed_for[1]] {
+            self.warmed_for = chrs.map(String::clone);
+            let ids = duel
+                .player
+                .tae
+                .effect_ids()
+                .into_iter()
+                .chain(duel.enemy.tae.effect_ids())
+                .map(i64::from)
+                .collect();
+            self.warm_up(ids);
+        }
+        self.adopt_warmed(false);
+    }
+
+    /// Starts warming these effects on a background thread (see `fxr_warm.rs`), in place of any
+    /// warm-up still running.
+    fn warm_up(&mut self, mut ids: Vec<i64>) {
+        ids.retain(|&id| id > 0 && !self.lib.is_compiled(id));
+        ids.sort_unstable();
+        ids.dedup();
+        self.warm = Some(std::sync::Mutex::new(warm::start(self.lib.index(), ids)));
+    }
+
+    /// Takes what the warm-up has finished; `wait` blocks until it is done.
+    fn adopt_warmed(&mut self, wait: bool) {
+        let Some(rx) = self.warm.as_mut() else {
+            return;
+        };
+        let rx = rx
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            let next = if wait {
+                rx.recv().ok()
+            } else {
+                match rx.try_recv() {
+                    Ok(warmed) => Some(warmed),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+                }
+            };
+            match next {
+                Some(warm::Warmed::Effect(id, tree, node)) => self.lib.adopt(id, tree, node),
+                Some(warm::Warmed::Texture(id, image)) => {
+                    if !self.textures.contains_key(&id) {
+                        self.ready_images.insert(id, *image);
+                    }
+                }
+                None => {
+                    self.warm = None;
+                    return;
+                }
+            }
         }
     }
 
@@ -292,6 +367,7 @@ impl FxrPlayer {
             root: None,
             age: 0.0,
             asleep: false,
+            prime: false,
         });
     }
 
@@ -306,21 +382,55 @@ impl FxrPlayer {
     /// Live particles of the camera-relative map effects within `radius` m (horizontally) of
     /// `at`, for the `SEKIRO_FXR_LOG` weather log (#84).
     pub(crate) fn map_particles_near(&self, id: i32, at: Vec3, radius: f32) -> usize {
-        fn near(n: &NodeInst, at: Vec3, radius: f32) -> usize {
-            n.particles
-                .iter()
-                .filter(|p| (p.pos - at).xz().length() < radius)
-                .count()
-                + n.children
-                    .iter()
-                    .map(|c| near(c, at, radius))
-                    .sum::<usize>()
+        self.map_particles_where(id, |p| (p - at).xz().length() < radius)
+    }
+
+    /// Live particles of the camera-relative map effect `id` whose position passes `keep`.
+    pub(crate) fn map_particles_where(&self, id: i32, keep: impl Fn(Vec3) -> bool) -> usize {
+        fn count(n: &NodeInst, keep: &dyn Fn(Vec3) -> bool) -> usize {
+            n.particles.iter().filter(|p| keep(p.pos)).count()
+                + n.children.iter().map(|c| count(c, keep)).sum::<usize>()
         }
         self.effects
             .iter()
             .filter(|e| e.key.0 == 5 && e.key.1 == id && !e.asleep)
             .filter_map(|e| e.root.as_ref())
-            .map(|root| near(root, at, radius))
+            .map(|root| count(root, &keep))
+            .sum()
+    }
+
+    /// Removes the falling weather particles (GPUStandardParticle, world space) of map effect
+    /// `id` that `covered(serial, position)` says lie under cover, so snow does not fall under a
+    /// roof (#79). Returns how many.
+    pub(crate) fn cull_map_weather(
+        &mut self,
+        id: i32,
+        covered: &mut impl FnMut(i32, Vec3) -> bool,
+    ) -> usize {
+        fn cull(n: &mut NodeInst, covered: &mut dyn FnMut(Vec3) -> bool) -> usize {
+            let mut gone = 0;
+            if n.cfg
+                .as_ref()
+                .is_some_and(|c| c.appearance[Field::Type].as_i64() == Some(10000))
+            {
+                let before = n.particles.len();
+                n.particles.retain(|p| p.attached || !covered(p.pos));
+                gone = before - n.particles.len();
+            }
+            gone + n
+                .children
+                .iter_mut()
+                .map(|c| cull(c, covered))
+                .sum::<usize>()
+        }
+        self.effects
+            .iter_mut()
+            .filter(|e| e.key.0 == 5 && e.key.1 == id && !e.asleep)
+            .filter_map(|e| {
+                let serial = e.key.2;
+                Some((serial, e.root.as_mut()?))
+            })
+            .map(|(serial, root)| cull(root, &mut |p| covered(serial, p)))
             .sum()
     }
 
@@ -386,6 +496,13 @@ impl FxrPlayer {
     ) {
         let key = (5, id, serial);
         if let Some(e) = self.effects.iter_mut().find(|e| e.key == key) {
+            if awake && e.stop {
+                // Retired by [`Self::retire_map_effect`] and asked for again: start it afresh.
+                e.root = None;
+                e.age = 0.;
+                e.stop = false;
+                e.persistent = true;
+            }
             if frozen && awake && at.translation != e.at.translation {
                 e.root = None;
                 e.age = 0.;
@@ -405,6 +522,30 @@ impl FxrPlayer {
                 e.persistent = true;
             }
         }
+    }
+
+    /// [`Self::map_effect`] for an effect that, when its tree is made, runs six seconds (the falling
+    /// snow's particle lifetime) before it is first drawn, so it appears already full.
+    pub(crate) fn map_effect_primed(&mut self, id: i32, serial: i32, at: Transform, frozen: bool) {
+        self.map_effect(id, serial, at, true, frozen);
+        if let Some(e) = self.effects.iter_mut().find(|e| e.key == (5, id, serial)) {
+            e.prime = true;
+        }
+    }
+
+    /// Lets map effect `id`/`serial` stop emitting and end once its particles have expired.
+    pub(crate) fn retire_map_effect(&mut self, id: i32, serial: i32) {
+        if let Some(e) = self.effects.iter_mut().find(|e| e.key == (5, id, serial)) {
+            e.persistent = false;
+            e.stop = true;
+            e.asleep = false;
+            e.age = e.age.max(EFFECT_STOP);
+        }
+    }
+
+    /// Removes map effect `id`/`serial` at once.
+    pub(crate) fn drop_map_effect(&mut self, id: i32, serial: i32) {
+        self.effects.retain(|e| e.key != (5, id, serial));
     }
 
     pub(crate) fn advance_map(&mut self, dt: f32) {
@@ -580,10 +721,11 @@ impl FxrPlayer {
                     .wrapping_add(self.steps as u32 * 31);
                 e.root = make_node(lib, &def, seed, 0);
                 if map
-                    && dt == 0.
+                    && (dt == 0. || e.prime)
                     && let Some(root) = &mut e.root
                 {
-                    for _ in 0..60 {
+                    // Two seconds, or six for a primed effect (the falling snow's lifetime).
+                    for _ in 0..if e.prime { 180 } else { 60 } {
                         step_node(root, lib, e.at, 1. / 30., false);
                     }
                     e.age = 2.;
@@ -828,6 +970,15 @@ impl Material for DistortMaterial {
     }
 }
 
+/// The lights a lit particle takes (#324): the light set in force, the map's irradiance volumes
+/// and every point light (map BTL and last frame's FXR 609 lights).
+#[derive(bevy::ecs::system::SystemParam)]
+struct ParticleLightInputs<'w, 's> {
+    lighting: Option<Res<'w, crate::lighting::MapLighting>>,
+    gi: Option<Res<'w, crate::fx_lighting::IrradianceCpu>>,
+    points: Query<'w, 's, (&'static PointLight, &'static GlobalTransform)>,
+}
+
 struct Frame<'a> {
     cam: &'a GlobalTransform,
     bufs: &'a mut HashMap<(i64, bool), Buf>,
@@ -835,6 +986,26 @@ struct Frame<'a> {
     lights: &'a mut Vec<FxLight>,
     distort: &'a mut HashMap<i64, Buf>,
     trail: &'a mut Vec<(Vec3, Vec3, f32)>,
+    /// What lights lit particles this frame (#324).
+    light: &'a mut crate::fx_lighting::ParticleLighting,
+}
+
+/// Shows every effect light of this frame, reusing the pooled entities. There is no count cap:
+/// Bevy's clustered culling bounds the cost, as for the BTL lights, and a nearest-N cap made
+/// farther lights pop in as nearer ones went out of range (#83).
+fn sync_lights(commands: &mut Commands, pool: &mut Vec<Entity>, lights: &[FxLight]) {
+    while pool.len() > lights.len() {
+        commands.entity(pool.pop().unwrap()).despawn();
+    }
+    for (i, fx_light) in lights.iter().enumerate() {
+        let light = fx_light.point_light();
+        let transform = Transform::from_translation(fx_light.position);
+        if let Some(&entity) = pool.get(i) {
+            commands.entity(entity).insert((light, transform));
+        } else {
+            pool.push(commands.spawn((light, transform)).id());
+        }
+    }
 }
 
 /// One FXR 609 point light of this frame.
@@ -867,6 +1038,25 @@ impl FxLight {
     }
 }
 
+impl crate::fx_lighting::NativeLight {
+    /// The inverse of [`FxLight::point_light`] for any Bevy point light (map BTL or FXR 609), at
+    /// the strength `native_clustered_light` in `map_material.wesl` gives it.
+    fn from_point_light(p: &PointLight, position: Vec3) -> Self {
+        let scale =
+            crate::map::native_point_light_scale() * crate::map::clustered_light_residual(p.radius);
+        let falloff = if p.radius > 0. { p.radius } else { p.range };
+        let c = p.color.to_linear();
+        Self {
+            position,
+            color: Vec3::new(c.red, c.green, c.blue) * p.intensity
+                / crate::lighting::LOCAL_LUMENS_PER_UNIT
+                * scale,
+            range: p.range,
+            b: 1. / falloff,
+        }
+    }
+}
+
 #[derive(Default)]
 struct FrameBuffers {
     bufs: HashMap<(i64, bool), Buf>,
@@ -874,6 +1064,7 @@ struct FrameBuffers {
     lights: Vec<FxLight>,
     distort: HashMap<i64, Buf>,
     trail: Vec<(Vec3, Vec3, f32)>,
+    light: crate::fx_lighting::ParticleLighting,
 }
 
 fn collect(n: &NodeInst, f: &mut Frame) {
@@ -883,6 +1074,20 @@ fn collect(n: &NodeInst, f: &mut Frame) {
     for ch in &n.children {
         collect(ch, f);
     }
+}
+
+/// The sprite's (X, Y) axes for OrientationMode 7, after case 7 in the 603 / 604 draws
+/// (`436d70`, `440a60`, #356): X is the particle's vector `v`, Y is `v x d` with `d` the line to
+/// the camera across `v`, so the sprite faces the camera round `v` (the runtime constant at
+/// `143f085d0` is `(0, 0, 1)`, its zero-cross fallback `(1, 0, 0)`). A zero `v` takes `fallback`.
+fn orientation_7(v: Vec3, fallback: Vec3, to_cam: Vec3, cam_f: Vec3) -> (Vec3, Vec3) {
+    let axis = v.try_normalize().unwrap_or(fallback);
+    let y = to_cam
+        .reject_from_normalized(axis)
+        .try_normalize()
+        .or_else(|| (-cam_f).reject_from_normalized(axis).try_normalize())
+        .map_or_else(|| axis.any_orthonormal_vector(), |d| axis.cross(d));
+    (axis, y)
 }
 
 fn collect_node(n: &NodeInst, c: &Config, f: &mut Frame) {
@@ -930,21 +1135,53 @@ fn collect_node(n: &NodeInst, c: &Config, f: &mut Frame) {
         }
         return;
     }
+    let world_pos = |p: &crate::fxr_tree::Particle| {
+        if p.attached {
+            n.world.transform_point(p.pos)
+        } else {
+            p.pos
+        }
+    };
+    let world_dir = |p: &crate::fxr_tree::Particle| {
+        if p.attached {
+            n.world.rotation * p.dir
+        } else {
+            p.dir
+        }
+    };
+    const OFFSETS: [Field; 3] = [Field::OffsetX, Field::OffsetY, Field::OffsetZ];
+    let has_offset = OFFSETS.iter().any(|&k| a.get(k).is_some());
+    let orientation = int(a, Field::Orientation, 1);
+    let node_y = n.world.rotation * Vec3::Y;
+    // Lit particles take only the lights and volumes reaching this node's particles (#324).
+    let lit = is_lit(a) && !n.particles.is_empty();
+    if lit {
+        let (min, max) = n
+            .particles
+            .iter()
+            .map(world_pos)
+            .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(min, max), w| {
+                (min.min(w), max.max(w))
+            });
+        f.light.cull(min, max);
+    }
     for p in &n.particles {
         let mut rnd = Rnd {
             seed: p.seed ^ 0x9999,
             k: 0,
         };
-        let world = if p.attached {
-            n.world.transform_point(p.pos)
-        } else {
-            p.pos
-        };
+        let world = world_pos(p);
         let fade = view_fade(a, world.distance(cam.translation()));
         if fade <= 0.0 {
             continue;
         }
         let mut col = particle_color(a, c, p, active_t, &mut rnd);
+        if lit {
+            let l = f.light.at(world);
+            for (v, l) in col.iter_mut().zip(l.to_array()) {
+                *v *= l;
+            }
+        }
         col[3] *= fade;
         for v in &mut col[..3] {
             *v *= env;
@@ -997,13 +1234,12 @@ fn collect_node(n: &NodeInst, c: &Config, f: &mut Frame) {
             }
             609 => {
                 let limit = scalar(a, Field::MaxViewDistance, active_t, &mut rnd, -1.);
-                if limit > 0. && world.distance_squared(cam.translation()) > limit * limit {
-                    continue;
-                }
                 let color = prop(a.get(Field::DiffuseColor), p.age, &mut rnd, [1.; 4]);
                 let intensity =
                     scalar(a, Field::DiffuseMultiplier, active_t, &mut rnd, 1.) * color[3].max(0.);
                 let radius = scalar(a, Field::Radius, active_t, &mut rnd, 0.);
+                let depth = (world - cam.translation()).dot(cam.forward().as_vec3());
+                let intensity = intensity * crate::lighting::light_view_fade(limit, depth, radius);
                 // The light object's falloff distance (object +0x90, 1.0 by default in
                 // 20d5f0); the builders store 1 / it as the diffuse w the shader's
                 // `1 / (1 + 0.7 (d / falloff)^2)` term uses (#141).
@@ -1046,36 +1282,43 @@ fn collect_node(n: &NodeInst, c: &Config, f: &mut Frame) {
                         * scalar(a, Field::AngularSpeedMultiplierZ, p.age, &mut rnd, 1.0)
                         * p.age)
                     .to_radians();
-                // OrientationMode: 1 / 6 camera, 7 / 4 yaw toward the camera, 2 the node's
-                // frame, 0 / 3 global.
-                let (right, up) = match int(a, Field::Orientation, 1) {
+                // OrientationMode: 1 / 6 camera, 4 yaw, 2 node frame, 0 / 3 global, 7 round the vector.
+                let (right, up) = match orientation {
                     0 | 3 => (Vec3::X, Vec3::Y),
                     2 => (n.world.rotation * Vec3::X, n.world.rotation * Vec3::Y),
-                    o @ (4 | 7) => {
-                        let axis = if o == 7 {
-                            n.world.rotation * Vec3::Y
-                        } else {
-                            Vec3::Y
-                        };
+                    4 => {
                         let to_cam = (cam.translation() - world)
-                            .reject_from(axis)
+                            .reject_from(Vec3::Y)
                             .normalize_or(cam_f);
-                        (axis.cross(to_cam).normalize_or(cam_r), axis)
+                        (Vec3::Y.cross(to_cam).normalize_or(cam_r), Vec3::Y)
                     }
+                    7 => orientation_7(world_dir(p), node_y, cam.translation() - world, cam_f),
                     _ => (cam_r, cam_u),
                 };
                 let (cr, sr) = (rz.cos(), rz.sin());
                 let (r2, u2) = (right * cr + up * sr, up * cr - right * sr);
                 let (hw, hh) = (r2 * w * 0.5, u2 * h * 0.5);
+                // offsetX / Y / Z move the unit quad before its size scales it: sprite widths and
+                // heights along its own axes (#356), on their own random stream.
+                let centre = if !has_offset {
+                    world
+                } else {
+                    let mut orng = Rnd {
+                        seed: p.seed ^ 0x0ff5,
+                        k: 0,
+                    };
+                    let o = OFFSETS.map(|k| scalar(a, k, p.age, &mut orng, 0.0));
+                    world + r2 * (w * o[0]) + u2 * (h * o[1]) + r2.cross(u2) * o[2]
+                };
                 let (corners, soft) = soften(
                     a,
                     (w.abs() + h.abs()) * 0.5,
                     cam,
                     [
-                        world - hw - hh,
-                        world + hw - hh,
-                        world + hw + hh,
-                        world - hw + hh,
+                        centre - hw - hh,
+                        centre + hw - hh,
+                        centre + hw + hh,
+                        centre - hw + hh,
                     ],
                 );
                 let l2 = int(a, Field::Layer2, 0);
@@ -1169,11 +1412,7 @@ fn collect_node(n: &NodeInst, c: &Config, f: &mut Frame) {
                 let len = scalar(a, Field::Length, p.emit_t, &mut rnd, 1.0)
                     * scalar(a, Field::LengthMultiplier, p.age, &mut rnd, 1.0)
                     * sy;
-                let d = if p.attached {
-                    n.world.rotation * p.dir
-                } else {
-                    p.dir
-                };
+                let d = world_dir(p);
                 let side = d.cross(cam_f).normalize_or(cam_r) * wl * 0.5;
                 let tail = world - d * len;
                 f.bufs.entry((-1, additive(blend))).or_default().quad(
@@ -1503,7 +1742,11 @@ fn texture_handle(
     // The effect shaders sample the DDS as plain UNORM (BC1 and BC7 UNORM, never *_SRGB) and
     // square the texture colour themselves, so decoding it as sRGB first applied the gamma twice
     // and starved the soft body of every flame sprite, leaving only the over-bright core.
-    let handle = match load_texture(&player.lib, id, false) {
+    let image = player
+        .ready_images
+        .remove(&id)
+        .or_else(|| load_texture(&player.lib, id, false));
+    let handle = match image {
         Some(image) => images.add(image),
         None => {
             warn!("FXR texture {id} is not installed or cannot be decoded");
@@ -1716,6 +1959,7 @@ fn render(
     mut lights: Local<Vec<Entity>>,
     mut buffers: Local<FrameBuffers>,
     mut streams: Option<ResMut<stream::VertexStreams>>,
+    lit: ParticleLightInputs,
 ) {
     if !player.enabled {
         return;
@@ -1739,12 +1983,23 @@ fn render(
             ))
         })
         .clone();
+    // A few warmed textures a frame, so their uploads do not all land in one frame.
+    let ready: Vec<i64> = player
+        .ready_images
+        .keys()
+        .take(WARM_UPLOADS)
+        .copied()
+        .collect();
+    for id in ready {
+        texture_handle(&mut player, &mut images, id, &white);
+    }
     let FrameBuffers {
         bufs,
         multi,
         lights: frame_lights,
         distort,
         trail,
+        light,
     } = &mut *buffers;
     for b in bufs.values_mut().chain(distort.values_mut()) {
         b.clear();
@@ -1753,6 +2008,14 @@ fn render(
         b.clear();
     }
     frame_lights.clear();
+    light.gather(
+        lit.lighting.as_deref(),
+        lit.gi.as_deref(),
+        lit.points
+            .iter()
+            .filter(|(p, _)| p.intensity > 0. && p.range > 0.)
+            .map(|(p, t)| crate::fx_lighting::NativeLight::from_point_light(p, t.translation())),
+    );
     let mut frame = Frame {
         cam,
         bufs,
@@ -1760,41 +2023,20 @@ fn render(
         lights: frame_lights,
         distort,
         trail,
+        light,
     };
     for e in player.effects.iter().filter(|e| !e.asleep) {
         if let Some(root) = &e.root {
             collect(root, &mut frame);
         }
     }
-    // The 16 nearest the camera (many alike, such as item glints, would tie on brightness).
-    let eye = frame.cam.translation();
-    frame.lights.sort_by(|a, b| {
-        a.position
-            .distance_squared(eye)
-            .total_cmp(&b.position.distance_squared(eye))
-            .then(b.intensity.total_cmp(&a.intensity))
-    });
-    frame.lights.truncate(16);
-    while lights.len() > frame.lights.len() {
-        commands.entity(lights.pop().unwrap()).despawn();
-    }
-    for (i, fx_light) in frame.lights.iter().enumerate() {
-        let light = fx_light.point_light();
-        let transform = Transform::from_translation(fx_light.position);
-        if let Some(&entity) = lights.get(i) {
-            commands.entity(entity).insert((light, transform));
-        } else {
-            lights.push(commands.spawn((light, transform)).id());
-        }
-    }
+    sync_lights(&mut commands, &mut lights, frame.lights);
     let (bufs, multi) = (frame.bufs, frame.multi);
     for key in frame.distort.keys() {
         if player.distort_batches.contains_key(key) {
             continue;
         }
-        let texture = load_texture(&player.lib, *key, false)
-            .map(|image| images.add(image))
-            .unwrap_or_else(|| white.clone());
+        let texture = texture_handle(&mut player, &mut images, *key, &white);
         let material = distort_materials.add(DistortMaterial { texture });
         let batch = new_batch(&mut commands, &mut meshes);
         commands
@@ -1897,6 +2139,36 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Collects every effect of `player` as `render` does, with `light` on lit particles.
+    fn collect_all(
+        player: &FxrPlayer,
+        cam: &GlobalTransform,
+        light: crate::fx_lighting::ParticleLighting,
+    ) -> FrameBuffers {
+        let mut buffers = FrameBuffers { light, ..default() };
+        let FrameBuffers {
+            bufs,
+            multi,
+            lights,
+            distort,
+            trail,
+            light,
+        } = &mut buffers;
+        let mut frame = Frame {
+            cam,
+            bufs,
+            multi,
+            lights,
+            distort,
+            trail,
+            light,
+        };
+        for e in &player.effects {
+            collect(e.root.as_ref().unwrap(), &mut frame);
+        }
+        buffers
+    }
 
     fn batch_test_app() -> App {
         let mut app = App::new();
@@ -2063,6 +2335,27 @@ mod tests {
         assert!((t.rotation * Vec3::X - Vec3::NEG_Z).length() < 1e-5);
     }
 
+    /// #313: a warmed effect's first spawn reads and parses no file in the frame, and its
+    /// textures wait decoded for the renderer.
+    #[test]
+    fn a_warmed_effect_spawns_without_parsing_in_the_frame() {
+        let cache = sekiro_sim::cache::root();
+        if !cache.join("raw/sfx").is_dir() {
+            eprintln!("skipped: no extracted cache");
+            return;
+        }
+        let mut player = FxrPlayer::new(cache);
+        // Wolf's footstep dust (400) and step effect (410), both in his TAE.
+        player.warm_up(vec![400, 410]);
+        player.adopt_warmed(true);
+        assert!(player.warm.is_none(), "the warm-up did not finish");
+        player.request(400, (0, 400, 0), Transform::IDENTITY, true, false);
+        player.advance(1.0 / 60.0);
+        assert!(player.effects[0].root.is_some(), "effect 400 did not start");
+        assert_eq!(player.lib.parses, 0, "the first spawn parsed effect files");
+        assert!(!player.ready_images.is_empty(), "no warmed textures");
+    }
+
     #[test]
     fn a_requested_effect_plays_out_and_is_dropped() {
         let mut player = FxrPlayer::new(PathBuf::from("missing-fxr-test-cache"));
@@ -2182,18 +2475,7 @@ mod tests {
         // Far away, so the pull barely changes the quads' projected size.
         const D: f32 = 1000.0;
         let cam = GlobalTransform::from(Transform::from_xyz(0., 2.5, D));
-        let mut buffers = FrameBuffers::default();
-        let mut frame = Frame {
-            cam: &cam,
-            bufs: &mut buffers.bufs,
-            multi: &mut buffers.multi,
-            lights: &mut buffers.lights,
-            distort: &mut buffers.distort,
-            trail: &mut buffers.trail,
-        };
-        for e in &player.effects {
-            collect(e.root.as_ref().unwrap(), &mut frame);
-        }
+        let buffers = collect_all(&player, &cam, Default::default());
         let mut quads = 0;
         for b in buffers.bufs.values() {
             for (q, t) in b.pos.chunks(6).zip(b.tan.chunks(6)) {
@@ -2211,44 +2493,99 @@ mod tests {
         assert!(quads > 2, "fog sprites drawn: {quads}");
     }
 
-    /// The native deferred point-light diffuse for a surface facing the light (N.L = 1), as
-    /// `native_clustered_light` in `map_material.wesl` computes it.
-    fn native_diffuse(light: &FxLight, d: f32) -> f32 {
-        let fall = (1. - (d / light.range).powi(2)).clamp(0., 1.);
-        let x = (d / light.falloff).powi(2);
-        light.intensity * fall / (1. + 0.7 * x)
-    }
-
-    /// #141: the item glint (FFX 61) lights a small spot, not a 1.5 m pool, while a typical
-    /// fire light (radius 5, falloff 2.5, the most common pair) still reaches the walls.
+    /// #83: the Outskirts lantern light (839531: radius 3, maxViewDistance 50) stays at full
+    /// power until its near edge is 50 m deep in the view, then fades out over 3.5 m, instead of
+    /// switching on at 50 m from the camera.
     #[test]
-    fn item_glint_light_falls_off_within_half_a_metre() {
+    fn lantern_light_fades_out_past_its_view_distance() {
         let cache = sekiro_sim::cache::root();
         if !cache
-            .join("raw/sfx/sfxbnd_commoneffects.ffxbnd.d/f000000061.fxr")
+            .join("raw/sfx/sfxbnd_commoneffects.ffxbnd.d/f000839531.fxr")
             .exists()
         {
             eprintln!("skipping: cache not extracted");
             return;
         }
         let mut player = FxrPlayer::new(cache);
+        player.hold(HELD, 839531, 0, Transform::IDENTITY, true);
+        for _ in 0..120 {
+            player.advance(1. / 60.);
+        }
+        let shown = |depth: f32| {
+            let cam = GlobalTransform::from(
+                Transform::from_xyz(0., 0., depth).looking_at(Vec3::ZERO, Vec3::Y),
+            );
+            let buffers = collect_all(&player, &cam, Default::default());
+            buffers.lights.iter().map(|l| l.intensity).sum::<f32>()
+        };
+        // Authored multiplier 2.5 and colour alpha 1.
+        for (depth, want) in [(40., 2.5), (53., 2.5), (54.75, 2.5 * 0.5), (57., 0.)] {
+            let got = shown(depth);
+            assert!(
+                (got - want).abs() < 1e-3,
+                "depth {depth}: {got}, want {want}"
+            );
+        }
+    }
+
+    /// #83: every effect light gets an entity; a nearest-16 cap made farther lights beyond the
+    /// start-3 gate pop in as Wolf walked toward them.
+    #[test]
+    fn every_effect_light_is_shown() {
+        let lights: Vec<_> = (0..40)
+            .map(|i| FxLight {
+                position: Vec3::new(i as f32 * 5., 0., 0.),
+                color: Color::WHITE,
+                intensity: 1.,
+                range: 5.,
+                falloff: 1.,
+            })
+            .collect();
+        let mut world = World::new();
+        let mut pool = Vec::new();
+        sync_lights(&mut world.commands(), &mut pool, &lights);
+        world.flush();
+        assert_eq!(world.query::<&PointLight>().iter(&world).count(), 40);
+        sync_lights(&mut world.commands(), &mut pool, &lights[..3]);
+        world.flush();
+        assert_eq!(world.query::<&PointLight>().iter(&world).count(), 3);
+    }
+
+    /// The native deferred point-light diffuse for a surface facing the light (N.L = 1), as
+    /// `native_clustered_light` in `map_material.wesl` computes it.
+    fn native_diffuse(light: &FxLight, d: f32) -> f32 {
+        let native =
+            crate::fx_lighting::NativeLight::from_point_light(&light.point_light(), Vec3::ZERO);
+        light.intensity * native.falloff(d)
+    }
+
+    /// FFX 61 (the item glint) held 1.5 s at the origin, or None when the cache is missing.
+    fn held_item_glint() -> Option<FxrPlayer> {
+        let cache = sekiro_sim::cache::root();
+        if !cache
+            .join("raw/sfx/sfxbnd_commoneffects.ffxbnd.d/f000000061.fxr")
+            .exists()
+        {
+            eprintln!("skipping: cache not extracted");
+            return None;
+        }
+        let mut player = FxrPlayer::new(cache);
         player.hold(GLINTS, 61, 0, Transform::IDENTITY, true);
         for _ in 0..90 {
             player.advance(1. / 60.);
         }
-        let cam = GlobalTransform::from(Transform::from_xyz(0., 1.5, 3.));
-        let mut buffers = FrameBuffers::default();
-        let mut frame = Frame {
-            cam: &cam,
-            bufs: &mut buffers.bufs,
-            multi: &mut buffers.multi,
-            lights: &mut buffers.lights,
-            distort: &mut buffers.distort,
-            trail: &mut buffers.trail,
+        Some(player)
+    }
+
+    /// #141: the item glint (FFX 61) lights a small spot, not a 1.5 m pool, while a typical
+    /// fire light (radius 5, falloff 2.5, the most common pair) still reaches the walls.
+    #[test]
+    fn item_glint_light_falls_off_within_half_a_metre() {
+        let Some(player) = held_item_glint() else {
+            return;
         };
-        for e in &player.effects {
-            collect(e.root.as_ref().unwrap(), &mut frame);
-        }
+        let cam = GlobalTransform::from(Transform::from_xyz(0., 1.5, 3.));
+        let buffers = collect_all(&player, &cam, Default::default());
         let [glint] = buffers.lights[..] else {
             panic!("one glint light, got {:?}", buffers.lights);
         };
@@ -2266,5 +2603,151 @@ mod tests {
             ..glint
         };
         assert!(native_diffuse(&fire, 2.) > 0.5 * native_diffuse(&fire, 0.));
+    }
+
+    /// #356: the item glint's rays (FFX 61, 603 on texture 10056, orientation 7, offsetX 0.4)
+    /// rise from the item along their particle's vector, within the emitter's 8 degree spread,
+    /// instead of lying across the floor centred on the item, seen from any side or above.
+    #[test]
+    fn item_glint_rays_rise_from_the_item() {
+        let Some(player) = held_item_glint() else {
+            return;
+        };
+        for eye in [
+            Vec3::new(0., 1.5, 3.),
+            Vec3::new(2.5, 1., -1.),
+            Vec3::new(0.3, 3., 0.8),
+        ] {
+            let cam = GlobalTransform::from(
+                Transform::from_translation(eye).looking_at(Vec3::ZERO, Vec3::Y),
+            );
+            let buffers = collect_all(&player, &cam, Default::default());
+            let rays = &buffers.bufs[&(10056, true)];
+            assert!(!rays.pos.is_empty());
+            for q in rays.pos.chunks(6) {
+                let [c0, c1, c2] = [q[0], q[1], q[2]].map(Vec3::from_array);
+                // Corners 0 -> 1 run along the sprite's X (its width), 1 -> 2 along its Y.
+                let along = c1 - c0;
+                let across = c2 - c1;
+                assert!(along.length() > across.length(), "{along} {across}");
+                assert!(
+                    along.normalize().y > 15f32.to_radians().cos(),
+                    "ray leans: {along} from {eye}"
+                );
+                let lo = q.iter().map(|v| v[1]).fold(f32::MAX, f32::min);
+                let hi = q.iter().map(|v| v[1]).fold(f32::MIN, f32::max);
+                assert!(lo > -0.2 && lo < 0.05, "ray starts at {lo} from {eye}");
+                assert!(hi > 0.5, "ray ends at {hi} from {eye}");
+            }
+        }
+    }
+
+    /// Orientation 7 faces the camera round the particle's vector, which is the sprite's X.
+    #[test]
+    fn orientation_7_turns_round_the_particle_vector() {
+        let v = Vec3::new(0.2, 1., 0.1).normalize();
+        for to_cam in [Vec3::X, Vec3::new(-1., 2., 0.5), Vec3::new(0.3, 0., -4.)] {
+            let (x, y) = orientation_7(v, Vec3::Y, to_cam, -to_cam.normalize());
+            assert!(x.distance(v) < 1e-5);
+            assert!(x.dot(y).abs() < 1e-5 && (y.length() - 1.).abs() < 1e-5);
+            assert!(y.dot(to_cam).abs() < 1e-4, "{y} {to_cam}");
+            assert!(
+                x.cross(y).dot(to_cam) < 0.,
+                "the sprite's Z points away from the camera"
+            );
+        }
+    }
+
+    /// Orientation 7 never gives a Y along the axis: a zero vector takes the fallback, and a
+    /// camera looking straight along the vector still gets a Y across it.
+    #[test]
+    fn orientation_7_degenerate_cases() {
+        let (x, y) = orientation_7(Vec3::ZERO, Vec3::Y, Vec3::Z, Vec3::NEG_Z);
+        assert_eq!(x, Vec3::Y);
+        assert!(x.dot(y).abs() < 1e-5 && (y.length() - 1.).abs() < 1e-5);
+        for v in [Vec3::Y, Vec3::new(0.3, -1., 0.2).normalize()] {
+            let (x, y) = orientation_7(v, Vec3::Y, v * 3., -v);
+            assert!(x.distance(v) < 1e-5);
+            assert!(x.dot(y).abs() < 1e-5, "{y} along {x}");
+            assert!((y.length() - 1.).abs() < 1e-5, "{y}");
+        }
+    }
+
+    /// #324: the gatehouse brazier's smoke (839530, lit, alpha blend) takes the sun's colour
+    /// rather than being drawn unlit at 1/8 whatever the light: its colour scales with the sun.
+    #[test]
+    fn lit_smoke_takes_the_sun() {
+        let cache = sekiro_sim::cache::root();
+        if !cache
+            .join("raw/sfx/sfxbnd_commoneffects.ffxbnd.d/f000839530.fxr")
+            .exists()
+        {
+            eprintln!("skipping: cache not extracted");
+            return;
+        }
+        let mut player = FxrPlayer::new(cache);
+        player.hold(HELD, 839530, 0, Transform::IDENTITY, true);
+        for _ in 0..300 {
+            player.advance(1. / 60.);
+        }
+        let cam = GlobalTransform::from(Transform::from_xyz(0., 1.5, 8.));
+        // Summed rgb of the alpha-blended (smoke) sprites under a grey native sun of `sun`.
+        let smoke = |sun: f32| -> f32 {
+            let mut light = crate::fx_lighting::ParticleLighting::default();
+            light.sun = Vec3::splat(sun);
+            let buffers = collect_all(&player, &cam, light);
+            let sprites = buffers
+                .bufs
+                .iter()
+                .filter(|((_, additive), _)| !additive)
+                .flat_map(|(_, b)| b.col.iter());
+            let multi = buffers.multi.values().flat_map(|b| b.col.iter());
+            sprites
+                .chain(multi)
+                .map(|c| c[0] + c[1] + c[2])
+                .sum::<f32>()
+                / crate::lighting::ENV_PER_UNIT
+        };
+        let (dark, one, two) = (smoke(0.), smoke(1.), smoke(2.));
+        let lit = one - dark;
+        assert!(lit > 0., "lit smoke ignores the sun: {dark} {one} {two}");
+        assert!(
+            ((two - dark) - 2. * lit).abs() < 1e-3 * lit,
+            "{dark} {one} {two}"
+        );
+    }
+
+    /// #323: the Outskirts gatehouse torches (brazier 839530 on `o116000`) light a warm pool on
+    /// the ground below the flame. Their own falloff (0.625 m) is traced, so the BTL by-eye
+    /// residual, fitted when every light used `b = 1/R`, must not dim them a second time: with
+    /// it the ground 1.3 m under the flame got 0.53 native units, without it 1.48.
+    #[test]
+    fn torch_light_lights_the_ground_below_its_flame() {
+        let cache = sekiro_sim::cache::root();
+        if !cache
+            .join("raw/sfx/sfxbnd_commoneffects.ffxbnd.d/f000839530.fxr")
+            .exists()
+        {
+            eprintln!("skipping: cache not extracted");
+            return;
+        }
+        let mut player = FxrPlayer::new(cache);
+        player.hold(HELD, 839530, 0, Transform::IDENTITY, true);
+        for _ in 0..180 {
+            player.advance(1. / 60.);
+        }
+        let cam = GlobalTransform::from(Transform::from_xyz(0., 1.5, 8.));
+        let buffers = collect_all(&player, &cam, Default::default());
+        let [torch] = buffers.lights[..] else {
+            panic!("one torch light, got {:?}", buffers.lights);
+        };
+        // Authored: radius 5, falloff 0.625, multiplier 0 to 6.4 over the first two seconds.
+        assert!((torch.range - 5.).abs() < 1e-4);
+        assert!((torch.falloff - 0.625).abs() < 1e-4);
+        assert!((torch.intensity - 6.4).abs() < 1e-3, "{}", torch.intensity);
+        let scale = crate::map::native_point_light_scale()
+            * crate::map::clustered_light_residual(torch.point_light().radius);
+        let ground = native_diffuse(&torch, 1.3) * scale;
+        assert!(ground > 1.2, "ground under the torch gets {ground}");
     }
 }

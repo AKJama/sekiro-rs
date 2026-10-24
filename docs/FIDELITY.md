@@ -13,6 +13,8 @@ Our scheduling policy keeps near (20 m), engaged and locked foes at the full fix
 Engagement wakes immediately without a backlog step; the LOD thresholds and rate are our policy, not recovered engine values.
 Sight rays run at FwLo's recovered 0.2 + rand*0.2 second search interval (FUN_140623ca0), with damage and nose distance checked immediately.
 Population presentation skips far offscreen pose/cloth uploads, updates distant visible poses with their simulation, and limits foe shadows to 30 m from the camera.
+Each foe is hidden and unskinned past its LodParam `draw_BorderDist` from the camera (row = NpcParam `defaultLodParamId`, since every shipped Enemy part authors LOD ID 255), with `draw_PlayDist` as hysteresis (#312); its simulation keeps running.
+That the distance is measured from the camera, and the row-0 fallback for a negative ID, follow the map-piece LOD rule and are not traced for characters.
 Cloth uses the 15 m camera range from FwLo's RustSekiro (`SHINOBI_CLOTH_RANGE`), is carried in its restart pose outside that range, and runs one parallel task per character.
 CPU cloth writes its actual output bounds; other foe meshes use dynamic skinned bounds when the pose changes.
 Compiled Lua script prototypes and model mesh/material handles are shared across actors; mutable VM globals and cloth buffers remain separate.
@@ -41,6 +43,15 @@ Intermediate-hour LUT resource blending and the renderer-global bloom-quality sc
 The scene-to-Bevy unit bridge remains inferred.
 Matched captures still show excess brightness and blue saturation, so this correction does not close L1 or M1 and supplies no replacement tint or multiplier.
 See [EXPOSURE.md](EXPOSURE.md) for the native evidence and measured limits.
+
+## Sun glow halo, issue #288
+
+The Glow Filter port takes its GPARAM fields and normaliser from the exe (see [LIGHTING.md](LIGHTING.md#glow-filter-sun-glow-halo-288-2026-10-23)).
+Untraced stand-ins: additive ONE+ONE for the final add into the glare, and a standard 13-tap Gaussian (sigma 2 texels) in place of the game's 13-tap glow weights.
+Only the sky dome feeds the glow: sky pixels (depth at infinity) of the fogged HDR scene times the dome's `g_GlowScale`, so clouds and fog in-scatter in front of the dome leak in at the dome's weight, and emissive map materials do not glow yet.
+Known gap: alpha-blended draws that write no depth (FXR sparks and fire, blended foliage) over the sky also pass the depth test and feed the glow at the dome's weight.
+The game avoids this because only materials with a glow output write its glow target; the port has no such target yet, and the cheap fix (reading the scene before the transparent pass) needs a copy of the HDR target per frame.
+The global fade is taken as 1, and each glow level halves the previous one; the downsample helper 1ca700's sizes are not traced.
 
 ## Distant mountain materials
 
@@ -256,6 +267,11 @@ Page 0 ("Important Places", rows 100-102) repeats idols that also sit on their a
 Found idols are kept in `Kit::found_idols` by `bonfireEntityId`; an idol counts as found once Wolf has lit or rested at it.
 The game records them by `eventflagId`; in the data the flag and the entity are one to one, so the entity stands in for the flag.
 The kneel guide at an idol not yet found reads "Commune with Sculptor's Idol" (イベントテキスト 10010182) and at a found one "Rest" (15000120), #187; which text the game picks is its own event script's choice, not traced, so "found" stands in for the game's lit flag.
+The kneel (#266) is the global wildcard `W_StatueAttachStart` of c0000's `Statue_SM`, so one press kneels from standing, walking, running, crouch-walking or a quick turn; Wolf's input is held only from the step after the press, so a walk's HKS update does not read a let-go stick and send its stop over the kneel.
+A press while sprinting or stepping does nothing, as c0000.hks's `Control` turns the idol's action button on (`act(3034, ACTION_BUTTON_EXEC_TYPE_BASE)`) only in the stand and crouch states, not in the sprint or the step.
+Standing up (#277) plays HKS StatueAttachEnd (a000_710330), whose TAE buffers presses from 0.4 s (flag 87) and opens every cancel window (move, step, jump, attack, guard and more) at 0.8 s, before its clip ends at 1.33 s.
+Wolf's input is no longer held then, so the HKS takes a move on the first frame of that window; the idol menu's key hold (keys pressed while a screen is over the game wait for their release) ends as he stands up too.
+The sim gates the press on the state's name (`Stand*`, `Crouch*`) rather than on that act call, and the exe's order of the engine's kneel event against the HKS's own events of the same frame is not traced: a step pressed in the same frame wins here.
 Wolf arrives at the idol's warp point: the c0000 MSB player part whose entity is the idol's minus 980 (idol 1101951, warp point 1100971), facing that part's yaw.
 All 58 rows have such a part, in the map the idol's entity names (`m{area}_{block}_00_00`), 0.9 to 7.2 m from the idol.
 That spot is also where Wolf now respawns after death, replacing the earlier guess of a point 1.5 m out from the kneeling spot.

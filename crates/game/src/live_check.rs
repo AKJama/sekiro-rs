@@ -610,6 +610,13 @@ pub(super) fn observe(
     sample["t"] = serde_json::json!(now);
     sample["step"] = serde_json::json!(sim.step);
     sample["grounded"] = serde_json::json!(body.grounded);
+    // The riding state the floor gives (SpEffect 4100), which switches the trees' walls (#134).
+    sample["riding"] = serde_json::json!(
+        sim.duel
+            .player
+            .tae_runtime
+            .has_timed(sekiro_sim::hit_filter::RIDING_SP_EFFECT)
+    );
     let wire = &sim.duel.player.wire;
     // The wire perch still holding Wolf up, if any (#230: it ends once he leaves it).
     sample["perch"] = serde_json::json!(wire.perch.map(|p| p.to_array()));
@@ -709,6 +716,7 @@ pub(super) fn observe(
         "frames": frames.len(),
         "frame_ms_median": pick(0.5),
         "frame_ms_p95": pick(0.95),
+        "frame_ms_p99": pick(0.99),
         "frame_ms_max": longest,
         "longest_loading_frame_ms": check.longest_loading_ms,
         "longest_start_frame_ms": check.longest_start_ms,
@@ -727,7 +735,7 @@ pub(super) fn observe(
         "samples": check.samples,
     });
     info!(
-        "live check: summary first frame {:?} s, rig {:?} s, ready {:?} s, ground {:?} s, sim {:?} s, map {:?} s, frame median {:?} ms p95 {:?} ms max {:?} ms, longest loading frame {:.0} ms, holes {}/{}, stop holes {}/{}, min floor coverage {:.2}",
+        "live check: summary first frame {:?} s, rig {:?} s, ready {:?} s, ground {:?} s, sim {:?} s, map {:?} s, frame median {:?} ms p95 {:?} ms p99 {:?} ms max {:?} ms, longest loading frame {:.0} ms, holes {}/{}, stop holes {}/{}, min floor coverage {:.2}",
         check.first_frame,
         check.rig_bound,
         check.play_ready,
@@ -736,6 +744,7 @@ pub(super) fn observe(
         check.map_loaded,
         pick(0.5),
         pick(0.95),
+        pick(0.99),
         longest,
         check.longest_loading_ms,
         check.holes,

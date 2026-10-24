@@ -3,9 +3,9 @@
 //! Adapted from FwLo's RustSekiro `src/fxr.rs` (MIT, see `CREDITS.md`), which plays effects from
 //! the named tree of EvenTorset's FXR library (Unlicense; the same tree
 //! [`sekiro_formats::fxr_json`] builds from our own reader). Semantics follow that library's
-//! action definitions: the node tree (2000 root, 2200 basic nodes, 2001 references, 2202 levels
-//! of detail), configs (1004 particles, 1005 child nodes), emitters (399 once, 300 periodic, 301
-//! by distance), emitter shapes (400-405), spread (500-503), particle movement
+//! action definitions: the node tree (2000 root, 2200 basic nodes, 2001 references, 2002 levels
+//! of detail, 2202 node emitters), configs (1004 particles, 1005 child nodes), emitters (399
+//! once, 300 periodic, 301 by distance), emitter shapes (400-405), spread (500-503), particle movement
 //! (55/60/84/105/64/65), node movement (1/15/34/83/106/120/122), and properties over
 //! Constant0 / ParticleAge / EmissionTime / ActiveTime with Linear / Stepped / Hermite / Bezier
 //! keyframes and RandomDelta / RandomFraction / RandomRange modifiers. Hermite keyframes blend as
@@ -210,6 +210,8 @@ pub struct FxrLib {
     textures: HashMap<i64, PathBuf>,
     cache: HashMap<i64, Option<Arc<Value>>>,
     compiled: HashMap<i64, Arc<NodeDef>>,
+    /// Effect files read and parsed by this library (not adopted ones).
+    pub parses: usize,
 }
 
 impl FxrLib {
@@ -266,6 +268,7 @@ impl FxrLib {
         if let Some(hit) = self.cache.get(&id) {
             return hit.clone();
         }
+        self.parses += 1;
         let tree = self
             .files
             .get(&id)
@@ -289,6 +292,72 @@ impl FxrLib {
         let node = Arc::new(NodeDef::new(&tree["root"]));
         self.compiled.insert(id, node.clone());
         Some(node)
+    }
+
+    pub fn is_compiled(&self, id: i64) -> bool {
+        self.compiled.contains_key(&id)
+    }
+
+    /// The same file index with nothing parsed yet, for a background warm-up.
+    pub fn index(&self) -> Self {
+        Self {
+            files: self.files.clone(),
+            textures: self.textures.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// Every effect this library has parsed: its tree and, when it parses, its compiled root.
+    pub fn parsed(&self) -> impl Iterator<Item = (i64, Option<Arc<Value>>, Option<Arc<NodeDef>>)> {
+        self.cache
+            .iter()
+            .map(|(&id, tree)| (id, tree.clone(), self.compiled.get(&id).cloned()))
+    }
+
+    /// Takes an effect parsed elsewhere (see [`Self::parsed`]), unless this library has it.
+    pub fn adopt(&mut self, id: i64, tree: Option<Arc<Value>>, compiled: Option<Arc<NodeDef>>) {
+        self.cache.entry(id).or_insert(tree);
+        if let Some(node) = compiled {
+            self.compiled.entry(id).or_insert(node);
+        }
+    }
+
+    /// The texture ids the effect's appearances draw with, through the effects it references.
+    /// Compiles every effect on the way.
+    pub fn texture_ids(&mut self, id: i64) -> Vec<i64> {
+        fn walk(lib: &mut FxrLib, node: &NodeDef, out: &mut Vec<i64>, depth: u32) {
+            if depth > 12 {
+                return;
+            }
+            if node.kind == 2001 {
+                if let Some(r) = lib.compiled(node.reference) {
+                    walk(lib, &r, out, depth + 1);
+                }
+                return;
+            }
+            if let Some(c) = &node.cfg {
+                for field in [
+                    Field::Texture,
+                    Field::Layer1,
+                    Field::Layer2,
+                    Field::Layer3,
+                    Field::NormalMap,
+                ] {
+                    let t = int(&c.appearance, field, 0);
+                    if t > 0 && !out.contains(&t) {
+                        out.push(t);
+                    }
+                }
+            }
+            for child in &node.children {
+                walk(lib, child, out, depth + 1);
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(root) = self.compiled(id) {
+            walk(self, &root, &mut out, 0);
+        }
+        out
     }
 
     pub fn uses_action(&mut self, id: i64, slot: &str, action: i64) -> bool {
@@ -400,6 +469,11 @@ pub struct NodeInst {
     /// NodeAcceleration (1 and kin): the speed gained along Z and the downward speed, each the
     /// running sum of its acceleration curve over the node's life.
     gained: Vec2,
+    /// Under a camera-following node (node movement 46), passed on to node-emitter children.
+    under_camera: bool,
+    /// GPUStandardParticle under the camera: how far a particle may fall behind before it is
+    /// mirrored ahead ([`untraced_mirror_distance`], #334).
+    mirror: Option<f32>,
 }
 
 pub struct Config {
@@ -462,7 +536,11 @@ impl NodeDef {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .take(if kind == 2202 { 1 } else { usize::MAX })
+                // A LevelsOfDetail node (2002) shows one child at a time by camera distance
+                // (reference/fxr NodeType); the first, nearest level is the one drawn (FwLo's
+                // RustSekiro rule). Running every level drew the far ones over the near one.
+                // A NodeEmitter (2202) keeps all its children: they are its templates.
+                .take(if kind == 2002 { 1 } else { usize::MAX })
                 .map(|n| Arc::new(Self::new(n)))
                 .collect(),
         }
@@ -470,14 +548,30 @@ impl NodeDef {
 }
 
 pub fn make_node(lib: &mut FxrLib, node: &NodeDef, seed: u32, depth: u32) -> Option<NodeInst> {
+    build_node(lib, node, seed, depth, false)
+}
+
+/// [`make_node`] for a node that may sit under a camera-following one (`under_camera`).
+fn build_node(
+    lib: &mut FxrLib,
+    node: &NodeDef,
+    seed: u32,
+    depth: u32,
+    under_camera: bool,
+) -> Option<NodeInst> {
     if depth > 12 {
         return None;
     }
     // ReferenceNode: another effect's root.
     if node.kind == 2001 {
         let r = lib.compiled(node.reference)?;
-        return make_node(lib, &r, seed ^ 0x55, depth + 1);
+        return build_node(lib, &r, seed ^ 0x55, depth + 1, under_camera);
     }
+    let under_camera = under_camera
+        || node
+            .cfg
+            .as_ref()
+            .is_some_and(|c| c.node_movement[Field::Type].as_i64() == Some(46));
     let cfg = node.cfg.clone();
     let mut rnd = Rnd { seed, k: 0 };
     let (mut local, mut delay, mut duration) = (Transform::IDENTITY, 0.0, -1.0);
@@ -514,17 +608,22 @@ pub fn make_node(lib: &mut FxrLib, node: &NodeDef, seed: u32, depth: u32) -> Opt
             kids.iter()
                 .enumerate()
                 .filter_map(|(i, k)| {
-                    make_node(
+                    build_node(
                         lib,
                         k,
                         seed.wrapping_mul(31).wrapping_add(i as u32 + 1),
                         depth + 1,
+                        under_camera,
                     )
                 })
                 .collect(),
             Vec::new(),
         )
     };
+    let mirror = cfg
+        .as_ref()
+        .filter(|c| under_camera && c.appearance[Field::Type].as_i64() == Some(10000))
+        .map(|c| untraced_mirror_distance(&c.appearance));
     Some(NodeInst {
         cfg,
         local,
@@ -543,6 +642,8 @@ pub fn make_node(lib: &mut FxrLib, node: &NodeDef, seed: u32, depth: u32) -> Opt
         detached: None,
         offset: Vec3::ZERO,
         gained: Vec2::ZERO,
+        under_camera,
+        mirror,
     })
 }
 
@@ -565,12 +666,15 @@ fn emit_point(c: &Config, t: f32, rnd: &mut Rnd, frame: Quat) -> (Vec3, Vec3) {
     let st = shape[Field::Type].as_i64().unwrap_or(400);
     let dirmode = int(shape, Field::Direction, 0);
     let s = |k: Field, d: f32, rnd: &mut Rnd| scalar(shape, k, t, rnd, d);
+    // The shape's own direction (InitialDirection 0, reference/fxr enums/InitialDirection.yml):
+    // the node's +Z (LocalNorth) for a point, disk or rectangle, out from the centre for a
+    // sphere and out from the axis for a cylinder. A disk emitted radially until #264, so the
+    // ground fire 800140's smoke discs, stood up by their +90 X turn, spread flat along the ground.
     let (pos, outward) = match st {
         401 => {
             let r = s(Field::Radius, 1.0, rnd) * rnd.next().sqrt();
             let a = rnd.next() * std::f32::consts::TAU;
-            let p = Vec3::new(a.cos() * r, a.sin() * r, 0.0);
-            (p, p.normalize_or(Vec3::Z))
+            (Vec3::new(a.cos() * r, a.sin() * r, 0.0), Vec3::Z)
         }
         403 => {
             let r = s(Field::Radius, 1.0, rnd);
@@ -769,14 +873,29 @@ pub fn step_node(n: &mut NodeInst, lib: &mut FxrLib, parent: Transform, dt: f32,
 
 /// CPU fallback for GPUStandardParticle. Integer durations/intervals use the FXR 30 Hz clock.
 fn weather(n: &mut NodeInst, a: &Action, dt: f32, alive: bool, previous: Vec3) {
+    let root = n.world.translation;
+    let delta = root - previous;
+    // CS_VFX_StandardParticle: when the root moved more than 1 mm this frame, a particle behind it
+    // and farther than the mirror distance is mirrored through it, to the same distance ahead
+    // (#334). The first step has no particles yet, so its meaningless `previous` never counts.
+    let mirror = n
+        .mirror
+        .filter(|_| delta.length() > 0.001)
+        .map(|d| (delta.normalize(), d * d));
     for p in &mut n.particles {
         let mut rnd = Rnd { seed: p.seed, k: 0 };
         let follow = scalar(a, Field::ParticleFollowFactor, p.age, &mut rnd, 0.);
         if n.time > 0. {
-            p.pos += (n.world.translation - previous) * follow;
+            p.pos += delta * follow;
         }
         p.age += dt;
         p.pos += p.dir * p.speed * dt;
+        if let Some((ahead, far)) = mirror {
+            let behind = root - p.pos;
+            if ahead.dot(behind) > 0.001 && behind.length_squared() > far {
+                p.pos += 2. * behind;
+            }
+        }
     }
     n.particles.retain(|p| p.age < p.life);
     let mut rnd = Rnd {
@@ -791,8 +910,7 @@ fn weather(n: &mut NodeInst, a: &Action, dt: f32, alive: bool, previous: Vec3) {
         // The authored count, thinned evenly over emissions when the pool cannot hold it.
         let quota = |k: i64| (k as f64 * authored as f64 * thinning).floor() as usize;
         let count = quota(n.emissions + 1) - quota(n.emissions);
-        let size = game_vec(prop(a.get(Field::EmitterSize), 0., &mut rnd, [1.; 4]));
-        let rotation = game_rot(prop(a.get(Field::EmitterRotation), 0., &mut rnd, [0.; 4]));
+        let (size, rotation) = emitter_box(a, &mut rnd);
         for i in 0..count.min(WEATHER_POOL.saturating_sub(n.particles.len())) {
             let seed = n
                 .seed
@@ -826,6 +944,25 @@ fn weather(n: &mut NodeInst, a: &Action, dt: f32, alive: bool, previous: Vec3) {
         n.emit_next += interval;
         guard += 1;
     }
+}
+
+/// GPUStandardParticle's emitter box: its size and turn.
+fn emitter_box(a: &Action, rnd: &mut Rnd) -> (Vec3, Quat) {
+    (
+        game_vec(prop(a.get(Field::EmitterSize), 0., rnd, [1.; 4])),
+        game_rot(prop(a.get(Field::EmitterRotation), 0., rnd, [0.; 4])),
+    )
+}
+
+/// UNTRACED stand-in for the mirror distance the game's update shader reads from
+/// `m_cs_attachParam.x` (ccbSceneParam offset 0x210): the exe code that fills it is not found,
+/// and no FXR field of the snow holds a matching value. Half the emitter box's widest horizontal
+/// extent (7.5 m for the camera snow 839500's 15 x 15 m box) keeps the density around a sprinting
+/// camera at a standing one's, where 5 m overshoots and 10 m falls short.
+fn untraced_mirror_distance(a: &Action) -> f32 {
+    let (size, rotation) = emitter_box(a, &mut Rnd { seed: 0, k: 0 });
+    let half = Mat3::from_quat(rotation).abs() * size.abs() * 0.5;
+    half.x.max(half.z).max(0.01)
 }
 
 /// Particles one GPUStandardParticle node keeps on the CPU.
@@ -915,7 +1052,7 @@ fn emit(n: &mut NodeInst, c: &Config, active_t: f32, rnd: &mut Rnd, lib: &mut Fx
                 &n.templates[..]
             };
             for t in pick {
-                if let Some(mut child) = make_node(lib, t, pseed ^ 0x77, 1) {
+                if let Some(mut child) = build_node(lib, t, pseed ^ 0x77, 1, n.under_camera) {
                     let rot = Quat::from_rotation_arc(Vec3::Z, d.normalize_or(Vec3::Z));
                     child.local = Transform::from_translation(p).with_rotation(rot) * child.local;
                     n.children.push(child);
@@ -1087,10 +1224,12 @@ pub fn frame_uvs(
 }
 
 /// Particle colour: color1 * color2 * color3 * the node's particleModifier colour, rgbMultiplier,
-/// alphaMultiplier (HDR above 1 feeds the bloom). Lit particles (lighting -2 / 0) are drawn
-/// unlit at 1/8 of their rgbMultiplier: where the game ships a lit config next to an unlit one
-/// for the same node, the unlit one's rgbMultiplier is the lit one's x 0.125 in all 48 such pairs
-/// (FwLo's measurement).
+/// alphaMultiplier (HDR above 1 feeds the bloom). A lit particle's ([`is_lit`]) colour is clamped
+/// to 1, for the caller to multiply by the native light at the particle (#324,
+/// `fx_lighting.rs`): the game's lit effect pixel shader (`GXFfxtessellateBlendSoftTexture.ppo`)
+/// takes `saturate(texture x colour x g_vColorScale)` times the sun plus the vertex's ambient and
+/// local light. The clamp here is on the colour alone, the same for any colour up to 1 since the
+/// texture is at most 1.
 pub fn particle_color(
     a: &Action,
     c: &Config,
@@ -1107,17 +1246,20 @@ pub fn particle_color(
         rnd,
         [1.0; 4],
     );
-    let lit = matches!(a[Field::Lighting].as_i64(), Some(-2 | 0));
-    let rgbm = scalar(a, Field::RgbMultiplier, active_t, rnd, 1.0) * if lit { 0.125 } else { 1.0 };
+    let rgbm = scalar(a, Field::RgbMultiplier, active_t, rnd, 1.0);
     let am = scalar(a, Field::AlphaMultiplier, active_t, rnd, 1.0);
     let k: [f32; 4] = std::array::from_fn(|i| c1[i] * c2[i] * c3[i] * pm[i]);
-    let h = hue_squared([k[0], k[1], k[2]]);
-    [
-        h[0] * rgbm,
-        h[1] * rgbm,
-        h[2] * rgbm,
-        (k[3] * am).clamp(0.0, 1.0),
-    ]
+    let mut h = hue_squared([k[0], k[1], k[2]]).map(|v| v * rgbm);
+    if is_lit(a) {
+        h = h.map(|v| v.clamp(0.0, 1.0));
+    }
+    [h[0], h[1], h[2], (k[3] * am).clamp(0.0, 1.0)]
+}
+
+/// Whether the appearance is lit (lighting -2 / 0): the game's effect shaders then take the
+/// scene's light (`g_ps_bEnableLighting`, #324).
+pub fn is_lit(a: &Action) -> bool {
+    matches!(a[Field::Lighting].as_i64(), Some(-2 | 0))
 }
 
 /// The game's effect pixel shaders split the particle colour into its length and direction,
@@ -1353,42 +1495,54 @@ mod tests {
         assert!(n.finished && n.particles.is_empty());
     }
 
-    /// #84: the installed camera snow (839500) keeps falling around a camera that runs at
-    /// Wolf's 6 m/s. It used to fill its 2048-particle pool in 1.7 s, then emit nothing until
-    /// that batch expired at 6 s, leaving 2 s in every 6 with no flake within 5 m.
-    #[test]
-    fn camera_snow_falls_steadily_around_a_running_camera() {
-        fn near(n: &NodeInst, at: Vec3, out: &mut usize) {
-            *out += n
-                .particles
+    /// Flakes of `def` within 5 m of a camera moving along +X at `speed` m/s, every 0.1 s from
+    /// 8 s to 20 s.
+    fn near_counts(lib: &mut FxrLib, def: &NodeDef, speed: f32) -> Vec<usize> {
+        fn near(n: &NodeInst, at: Vec3) -> usize {
+            n.particles
                 .iter()
                 .filter(|p| (p.pos - at).xz().length() < 5.)
-                .count();
-            for c in &n.children {
-                near(c, at, out);
-            }
+                .count()
+                + n.children.iter().map(|c| near(c, at)).sum::<usize>()
         }
-        let mut lib = FxrLib::scan(&sekiro_sim::cache::root());
-        let def = lib.compiled(839500).expect("camera snow 839500 installed");
-        let mut n = make_node(&mut lib, &def, 1, 0).unwrap();
+        let mut n = make_node(lib, def, 1, 0).unwrap();
         let dt = 1. / 60.;
         let mut counts = Vec::new();
         for f in 0..60 * 20 {
-            let at = Vec3::new(6. * f as f32 * dt, 1.6, 0.);
-            step_node(&mut n, &mut lib, Transform::from_translation(at), dt, false);
+            let at = Vec3::new(speed * f as f32 * dt, 1.6, 0.);
+            step_node(&mut n, lib, Transform::from_translation(at), dt, false);
             if f >= 60 * 8 && f % 6 == 0 {
-                let mut c = 0;
-                near(&n, at, &mut c);
-                counts.push(c);
+                counts.push(near(&n, at));
             }
         }
-        let mean = counts.iter().sum::<usize>() as f32 / counts.len() as f32;
-        let (min, max) = (counts.iter().min().unwrap(), counts.iter().max().unwrap());
-        assert!(mean > 50., "mean {mean}");
-        assert!(
-            *min as f32 > 0.6 * mean && (*max as f32) < 1.4 * mean,
-            "near counts {min}..{max}, mean {mean}"
-        );
+        counts
+    }
+
+    /// #84 and #334: the installed camera snow (839500) keeps falling around a camera that
+    /// sprints at 8 m/s or flies at 12 m/s for 20 s, steadily and about as densely as around one
+    /// standing still. #84: it used to fill its 2048-particle pool in 1.7 s, then emit nothing
+    /// until that batch expired at 6 s. #334: flakes stayed where they fell, so a sprint left
+    /// them behind (a fifth of the standing density at 8 m/s) until the game's mirror-ahead rule.
+    #[test]
+    fn camera_snow_falls_steadily_around_a_running_camera() {
+        let mut lib = FxrLib::scan(&sekiro_sim::cache::root());
+        let def = lib.compiled(839500).expect("camera snow 839500 installed");
+        let mean = |c: &[usize]| c.iter().sum::<usize>() as f32 / c.len() as f32;
+        let standing = mean(&near_counts(&mut lib, &def, 0.));
+        assert!(standing > 50., "standing mean {standing}");
+        for speed in [8., 12.] {
+            let counts = near_counts(&mut lib, &def, speed);
+            let m = mean(&counts);
+            let (min, max) = (counts.iter().min().unwrap(), counts.iter().max().unwrap());
+            assert!(
+                m > 0.8 * standing,
+                "{speed} m/s: mean {m}, standing {standing}"
+            );
+            assert!(
+                *min as f32 > 0.6 * m && (*max as f32) < 1.4 * m,
+                "{speed} m/s: near counts {min}..{max}, mean {m}"
+            );
+        }
     }
 
     /// #60: InitialDirection 6 is the node's local +Z and 1 is world up, whatever the node's
@@ -1488,6 +1642,120 @@ mod tests {
             up < 2.5 && down > -2.0 && out < 2.0,
             "spread {up} up, {down} down, {out} out"
         );
+    }
+
+    /// Steps an installed effect at 30 Hz for `secs` at `place` and returns the mean offset from
+    /// the emitter of its free (unattached) particles older than 1 s, as (mean up, mean
+    /// horizontal distance, mean horizontal offset length, samples): smoke that rises has its up
+    /// well above its horizontal distance.
+    fn free_particle_drift(id: i64, secs: f32, place: Transform) -> (f32, f32, f32, usize) {
+        fn walk(n: &NodeInst, at: Vec3, sum: &mut (Vec3, f32, usize)) {
+            for p in n.particles.iter().filter(|p| !p.attached && p.age > 1.0) {
+                let w = p.pos - at;
+                sum.0 += w;
+                sum.1 += w.xz().length();
+                sum.2 += 1;
+            }
+            for c in &n.children {
+                walk(c, at, sum);
+            }
+        }
+        let mut lib = FxrLib::scan(&sekiro_sim::cache::root());
+        let def = lib.compiled(id).expect("effect installed");
+        let mut n = make_node(&mut lib, &def, 1, 0).unwrap();
+        let mut sum = (Vec3::ZERO, 0f32, 0usize);
+        for f in 0..(secs * 30.) as usize {
+            step_node(&mut n, &mut lib, place, 1. / 30., false);
+            if f % 6 == 0 {
+                walk(&n, place.translation, &mut sum);
+            }
+        }
+        let k = sum.2.max(1) as f32;
+        (sum.0.y / k, sum.1 / k, (sum.0 / k).xz().length(), sum.2)
+    }
+
+    /// The Outskirts night ground fire (o116060 dummy 200, FXR 800140) at its placement.
+    fn ground_fire_place() -> Transform {
+        Transform::from_xyz(-219.47, -59.28, 107.51)
+            .with_rotation(Quat::from_array([0.011, -0.421, -0.024, 0.907]).normalize())
+    }
+
+    /// #264: a disk emitter's own direction (InitialDirection 0) is the node's +Z, as for a
+    /// point or a rectangle, not out from the disk's centre.
+    #[test]
+    fn disk_emits_along_its_normal() {
+        let tree = json!({"type":2200,"configs":[{"appearance":{"type":603},
+            "emitterShape":{"type":401,"direction":0,"radius":2.0}}],"nodes":[]});
+        let node = NodeDef::new(&tree);
+        let c = node.cfg.as_ref().unwrap();
+        let mut rnd = Rnd { seed: 5, k: 0 };
+        for _ in 0..8 {
+            let (pos, dir) = emit_point(c, 0.0, &mut rnd, Quat::IDENTITY);
+            assert!(
+                pos.z.abs() < 1e-6 && dir.distance(Vec3::Z) < 1e-6,
+                "{pos} {dir}"
+            );
+        }
+    }
+
+    /// #264: the ground fire 800140's smoke discs (turned +90 about X to face up, 1.27 m/s,
+    /// rising gravity) climb as a column, as in the game. With the disk emitting out from its
+    /// centre they spread 4.3 m along the ground for 1.9 m of rise.
+    #[test]
+    fn ground_fire_smoke_rises() {
+        let (up, out, _, count) = free_particle_drift(800140, 10., ground_fire_place());
+        assert!(count > 500, "{count} particle samples");
+        assert!(up > 4.0 && up > 4.0 * out, "smoke {up} m up, {out} m out");
+    }
+
+    /// #268: the ground fire 800140 is a LevelsOfDetail node (2002) over a near and a far level,
+    /// and its near level's NodeEmitter (2202, selector 200 "all") holds the flames and smoke
+    /// in one template and the 604 fire sheet in another. Only the near level draws, with both
+    /// templates. Running both levels stacked a second 15 m additive glow and a second smoke
+    /// column (blend 6) over the first, washing Wolf orange; keeping one template dropped the
+    /// fire sheet.
+    #[test]
+    fn ground_fire_draws_one_level_with_every_template() {
+        fn walk(n: &NodeInst, out: &mut Vec<(i64, i64, i64)>) {
+            if let Some(c) = n.cfg.as_ref().filter(|_| !n.particles.is_empty()) {
+                let a = &c.appearance;
+                out.push((
+                    a[Field::Type].as_i64().unwrap_or(0),
+                    int(a, Field::BlendMode, 2),
+                    int(a, Field::Texture, 0),
+                ));
+            }
+            for ch in &n.children {
+                walk(ch, out);
+            }
+        }
+        let mut lib = FxrLib::scan(&sekiro_sim::cache::root());
+        let def = lib.compiled(800140).expect("effect installed");
+        let mut n = make_node(&mut lib, &def, 1, 0).unwrap();
+        let place = ground_fire_place();
+        for _ in 0..300 {
+            step_node(&mut n, &mut lib, place, 1. / 30., false);
+        }
+        let mut drawn = Vec::new();
+        walk(&n, &mut drawn);
+        let glows = drawn.iter().filter(|d| d.0 == 603 && d.2 == 1000).count();
+        assert_eq!(glows, 1, "ground glows drawn: {drawn:?}");
+        assert!(
+            !drawn.iter().any(|d| d.1 == 6),
+            "far level drawn: {drawn:?}"
+        );
+        assert!(drawn.iter().any(|d| d.0 == 604), "no fire sheet: {drawn:?}");
+    }
+
+    #[test]
+    #[ignore = "prints the free particles' drift of a few map effects"]
+    fn print_effect_drifts() {
+        for id in [800140, 300163, 839530, 839542, 839543] {
+            println!(
+                "{id}: {:?}",
+                free_particle_drift(id, 10., ground_fire_place())
+            );
+        }
     }
 
     #[test]

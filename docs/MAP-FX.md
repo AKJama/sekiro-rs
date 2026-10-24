@@ -29,6 +29,8 @@ Their settled lit/unlit presentation reads the object's own TAE idle animation 1
 Both idles are inventoried for every idol, tagged lit or unlit (`IdolIdle`), and only the one matching the idol's state shows: lit when the story lights it (bonfire flag or kindling) or once Wolf has lit it in play (`Kit::found_idols`), #154.
 The unlit idle (FFX 1010) is embers circling the idol 0.6 m out at 0.75 m up; the lit one (FFX 1011, 1012 at the temple's o115040) is the flame 1.1 m up, just above the hands.
 Before #154 the inventory held only the first-visit idle, so an idol Wolf lit kept its circling embers instead of the flame.
+An effect on a dummy takes the dummy's frame (its forward and upward), not only its position, as held weapons do (#278).
+The idols' dummy 100 faces the model's -Z, where the raised hands are, so FFX 1011's flame node at +Z 0.125 m lands above the hands; placed with the part's facing alone it hung 0.25 m behind the head.
 The animation-selection bridge is an explicit approximation until the native bonfire controller is traced; the FXR IDs and dummy locations themselves come from TAE.
 The inventory encodes this provenance with command 200903, distinguishing registration-driven TAE from explicit 2006 object FX commands.
 An activation part can be a meshless helper, so effects use its authored residency demand and story enablement instead of requiring that a mesh was rendered.
@@ -36,6 +38,35 @@ An activation part can be a meshless helper, so effects use its authored residen
 Native Outskirts event 11105107 deletes 1108010/1108020, waits two seconds and selects ordinary snow or invasion embers using flags 8302/9100, region 1102107 and map membership.
 Castle event 11115170 deletes and restores snow entity 1114350, suppressing it for invasion, regions 1112150/1112151 and player SpEffect 110040.
 The retained region graph resolves the authored composite indoor volumes.
+These event regions are the game's only data rule for indoor snow (#79): no param or GPARAM names an indoor state, and SpEffect 110040 in the Castle event is the underwater check (SpEffectParam "underwater judgment"), not an indoor one.
+Outskirts region 1102107 is one 20 x 16 x 8 m box over the temple building at MSB (94.4, -52.2, -154.1), collision h023200.
+The Sculptor's hall at start 0 (collision h022400) has LightSet 110 like that building but no region, so the event keeps its snow on there.
+Yet in the real game no snow falls inside the hall (checked by the user, 2026-10-22), so the engine hides weather under a roof by a rule not yet traced.
+
+### Roof cover for falling weather (#79)
+
+What the exe and data show (read-only Ghidra copy, `sekiro.exe` 1.6.0.0):
+- The camera snow 839500 is one GPUStandardParticle (action 10000) node.
+  Its fields2 slot 31, named `unkHideIndoors` by the community schema, is 1; slot 30 (`shadowDarkness`) is 0 and `particleCollision` is 0.
+  The same slot is 1 on 29 of the 47 installed 10000 actions, including skill effects such as 7111240, so it is not a weather-only switch, and its runtime reader was not found within the time box.
+- The GPU particle shaders have no indoor input.
+  `CS_VFX_StandardParticleCollision` only bounces particles off the camera depth buffer (`g_csDepthMap`, shape 6, restitution in `m_HitParam`); the pixel shaders multiply colour (not alpha) by the sun shadow volume by `g_ps_BillboardShadowIntensity`.
+- `GXVfxStandardParticleAppearance` (vtable 326abc8, init 40ea70 / 40f690, field parse 40eb10) is the CPU side; the character physics debug flag `DbgCheckRoof` (menu bc0280, read only in bcae00) belongs to a character roof sphere cast, not to effects.
+- No string in the exe names weather, rain, indoor or interior effects.
+
+What we do: after each map FX step, every particle of a falling-weather placement (camera-relative 10000) that lies below the highest play collision surface over its 0.5 m column is removed (`WeatherCover` in `crates/game/src/map_fx.rs`).
+That reproduces what the game shows (no snow under the hall roof, snow in the open yard and over the roof) without claiming the engine's mechanism.
+Columns are looked up lazily from `CollisionWorld::surfaces_at` and cached until the collision world changes.
+A flake falling under an eave is removed rather than hidden; for straight-falling snow the two look the same.
+Only the play mode has the collision; the map viewer and its render gates keep uncovered snow.
+Seen from under a roof, the open sky keeps its snow (#281).
+The camera snow's emitter is a 15 x 15 x 5 m box (emitterSize, turned 90 degrees about X) centred on the camera, its flakes live 6 s and fall at about 1 m/s, so every flake is within about 8.5 m of the camera horizontally.
+From start 0 in the Sculptor's hall the whole box is under the roof, while the door seen to the right of the start view opens on the yard 15 m away, so no snow fell there (measured: 0 flakes per square metre of open yard 16 to 23 m ahead, against 7.9 within 5 m of a camera standing in the yard).
+While the camera is under cover, `SkyFill` in `crates/game/src/map_fx.rs` places one more instance of the same effect, fixed in the world, 7.5 m past the first uncovered column straight ahead (snapped to a 7.5 m grid), primed six seconds so it appears full; its flakes inside the camera's own box are removed, so the two never overlap, and the roof cover applies as before (now 7.1 per square metre in that yard).
+Turning away puts that instance to sleep (up to six are kept to wake again); stepping into the open retires it, so its flakes fall out over 6 s instead of vanishing.
+Open sky is judged by the same play collision, so a room whose roof has no collision counts as open (the lower room south of the hall start, with the carved statues, has none over it).
+This is our approximation; how the game shows snow beyond the camera box is not traced.
+The underwater SpEffect 110040 condition is not implemented.
 The rooftop ordinary-fight and Tomoe transitions are described in LIGHTING.md's Genichiro snow audit.
 
 ## Runtime and fidelity limits
@@ -97,13 +128,16 @@ SEKIRO_NO_MAP_FX disables this module at runtime while retaining the same execut
 Effects farther than 120 metres sleep and submit no particles or lights; sleeping trees can be evicted when the shared 192-effect budget fills.
 The player retains its global particle budget and per-node pool bounds.
 Effect meshes remain transparent, omit prepass/shadow rendering and stay off the geometry/collision diagnostic layers.
-Effect lights reuse a bounded pool of sixteen entities and the existing scene-to-lumens bridge.
+Effect lights reuse a pool of entities and the existing scene-to-lumens bridge, with no count cap: Bevy's clustered culling bounds the cost, and the former nearest-16 cap made farther lights pop in on approach (#83).
 
 Action 10000 has a bounded CPU implementation using the authored texture, colour, size variation, velocity variation, emission volume, follow factor and duration fields.
 The integer emission/duration fields are interpreted on the FXR 30 Hz clock; the native GPU scheduler's exact count semantics remain unverified.
 Each node keeps at most 2048 particles; when the steady population (count per emission times emissions per lifetime) is larger, every emission is thinned by the same fraction so the population stays steady (#84).
 The camera snow 839500 wants 40 flakes every 1/30 s for 6 s (7200), so it keeps about 28 percent of them.
 Before #84 the pool filled in 1.7 s and then emitted nothing until that batch expired, so a running Wolf left the snow behind for about two seconds in every six.
+The game keeps camera weather up with a moving camera in its update shader `CS_VFX_StandardParticle` (#334): when the root has moved this frame and a particle lies behind it, farther than `m_cs_attachParam.x`, the particle is mirrored through the root to the same distance ahead.
+We apply that rule to the 10000 nodes under a camera-following node (movement 46), with an untraced stand-in for the distance: half the emitter box's widest horizontal extent (7.5 m for 839500).
+The exe code that fills `m_cs_attachParam` is not traced; 7.5 m keeps the density within 5 m of a camera sprinting at 8 to 12 m/s at that of a standing one (about 790 against 730 flakes), where without the rule it fell to a fifth.
 This fallback does not yet reproduce GPU collision, all emitter shapes, random turns, angular motion or every acceleration/growth field.
 Camera-follow detection comes from native node movement 46 in the FXR tree, including effect references.
 
@@ -275,13 +309,31 @@ w   = 1 / R
 
 `c` and `power` are the diffuse colour and its alpha (property block offsets 0x70 and 0x7c).
 `blink` is object offset 0x258 (spot) or 0x1dc (point), constructed as 1.0 and rewritten by the effect's flicker (FXR 609 `flickerBrightness`, `flickerIntervalMin/Max`).
-`distFade` is `20d9c0`: 1 inside the view distance, a linear ramp to 0 at `ViewDist`.
+`distFade` is `20d9c0`: 1 while `depth - radius` is within the view distance (object +0xbc, FXR 609 `maxViewDistance`), then a linear ramp to 0 over `min(0.07 * ViewDist, 10)` metres (`.rdata` 0x32890bc and 0x32892a0).
+`depth` is the dot product with the camera matrix row at camera +0x130..+0x13c (traced, #339); that this row is the view axis is inferred, not traced.
+Until #83 effect lights were cut off hard at `maxViewDistance` from the camera, so the Outskirts lanterns (839531, 50 m) switched on as Wolf walked toward them; `light_view_fade` in `lighting.rs` now applies this ramp.
+
+BTL lights use the same cull (traced 2026-10-24, #339).
+The point builder `210010` (spot: `211610`) calls `20d9c0(light, camera, centre, radius, P)` with `radius = light+0x19c * 2.0`, and drops the light when the result is 0.
+A light that survives draws its shadow map when the scene allows local-light shadows; there is no separate shadow limit.
+Light +0x190..+0x19c is the bounding sphere from the point ctor `20fd20`; the loader `153ab0` fills +0x19c with the BTL range (record +88), so the radius is twice the range.
+The loader also writes light +0xbc from BTL record +196, a per-light view distance: 0 in Ashina (m11_00, m11_01, m17_00), 10 to 1000 m in 50 records elsewhere.
+The depth is the dot product of the centre with the camera matrix row at camera +0x130..+0x13c.
+When +0xbc is 0, `20d9c0` returns 1 (no cull) unless `P.auto` is set; otherwise the distance is `min(P.base + radius * P.scaler, P.max)`, and a non-zero +0xbc replaces it outright.
+Either distance is multiplied by `P.factor` and faded over `min(0.07 * dist, 10)` as above, and the result also scales the light's intensity (light +0xf4, 1.0).
+`142260` builds `P` from the record that the container at `DAT_143f3b490+0x118b0` returns for the current and next light-set keys, blended by the weight at +0x111b8: +0x68 base, +0x6c scaler, +0x70 max, +0x74 auto.
+`28e6d0` binds those four fields (at the same offsets plus 0xd0) to the `Setting Info[Yebis]` gparam params `SceneSetting- LightCollect- BaseDist`, `-DistScaler`, `-DistMax` and `- Auto Compute Enable`.
+`mapbase.gparam` sets them to 10, 10, 130 and true (`default.gparam` has auto off), and no Ashina map file overrides them.
+`P.factor` is `localLightDistFactor` at GConfig +0x4c, 1.0 at the High lighting quality.
+So a range-6 lantern keeps full intensity to 142 m of view depth and is gone by 151 m.
+`update_local_lights` in `map_lights.rs` applies this, reading the params from the shown gparam blend.
+Before, every light of a connected block was spawned, and the seven shadowed m17 lanterns about 380 m below the Castle gate drew 42 cube-face shadow views.
 Offsets 0xf8 (`ScatteringScale`, FXR `volumeDensity`) and 0xfc (`ScatteringBlinkInfluence`) are read only when the first flag is set, which is the volumetric-fog scattering pass; the deferred pass never uses them.
 Offset 0x108 is `AntiExposureRate` (FXR `adaptationExponent`, default 0, 0 in 800140, 800150 and the brazier effects).
 The factor is `powf(2, -(rate * ctx[0x458]))`; `ctx[0x458]` is the scene EV, which `SHADER-INPUTS.md` records as 0 in shipped builds (`SC_PreExposure = 2^EV = 1`).
 So the native buffer is in the same units as the directional light and the unit factor is exactly 1 (`NATIVE_LIGHT_BUFFER_SCALE`).
 The FXR 800140 light also ramps its multiplier from 0 to 19.2 over 2 s, and the flicker (brightness 0.75 to 1 every 0.125 to 0.25 s) is not modelled; both only lower the mean.
-Nothing traced explains the 3 to 5 times excess at the former 4500 bridge, so the earlier by-eye 0.25 stays as `NATIVE_POINT_LIGHT_UNEXPLAINED_RESIDUAL` (override `SEKIRO_MAP_POINT_LIGHT_SCALE` for the total).
+Nothing traced explains the 3 to 5 times excess at the former 4500 bridge, so the earlier by-eye 0.25 stays as `BTL_POINT_LIGHT_UNEXPLAINED_RESIDUAL`, for BTL lights only since #323 (see "Torch pools" below; `SEKIRO_MAP_POINT_LIGHT_SCALE` overrides the unit factor).
 The bridge itself is now traced as `pi / exposure = 3135.61` (see [EXPOSURE.md](EXPOSURE.md#brightness-audit-2026-10-15)), which is 0.697 of 4500, so the constant is rewritten as 0.25 * 4500 / 3135.61 = 0.359 to keep the same by-eye total.
 The same audit found the sun, fill and local directional slots 4 to 7 times too bright against retail, so the point-light residual is probably the same unexplained direct-light factor rather than a point-light unit.
 
@@ -315,7 +367,7 @@ For FXR 609 lights `+0x90` is taken to be the property `unk_ds3_p2_0`: across al
 The glint has R 1.5 and falloff 0.25, so its `1 / (1 + 0.7 (d/0.25)^2)` term drops to 0.26 at 0.5 m and 0.08 at 1 m, where `b = 1/R` gave 0.86 and 0.76.
 `fxr.rs` now reads the falloff and passes it in Bevy's `PointLight::radius`; `native_clustered_light` uses it for `b` when it is positive.
 BTL lights keep radius 0 and therefore `b = 1/R`; which BTL field feeds `+0x90` is not traced.
-Fire lights also fall off faster now (brazier 839530: R 5, falloff 0.625; ground fire 800140: R 5, falloff 1.25), so `NATIVE_POINT_LIGHT_UNEXPLAINED_RESIDUAL`, fitted by eye with `b = 1/R`, may need refitting at spot-022 and spot-056.
+Fire lights also fall off faster now (brazier 839530: R 5, falloff 0.625; ground fire 800140: R 5, falloff 1.25), so `NATIVE_POINT_LIGHT_UNEXPLAINED_RESIDUAL`, fitted by eye with `b = 1/R`, may need refitting at spot-022 and spot-056 (done in #323: FXR lights no longer take it).
 The other unused 609 fields do not explain the pool: `adaptationExponent` (0.6 here) scales by `2^(-rate * EV)` with EV 0 in shipped builds, `volumeDensity` is read only in the volumetric scattering pass, and the flicker (`flickerBrightness` 0.5 every 2 to 2.5 s) only lowers the mean; flicker is still not modelled.
 Live check at Item_宝_02 (`--hour 1`): mean pixel value of the lantern base 1 m from the item fell from 108 to 53 and of the plants from 123 to 52 (ambient), and the item itself from 193 to 118.
 Fire check at spot-022 (ground fire 800140, `--hour 1`, mean red): the ground at the fire went from 223 to 140, the ground between the fire and Wolf from 167 to 55, the dark side stayed at 28 to 26.
@@ -324,6 +376,18 @@ The residual is left unchanged: the remaining gap is mostly our darker ambient (
 The light radius also feeds Bevy's sphere-light model, but only its specular (roughness widening and a solid-angle term); diffuse uses the light centre.
 Map pieces and characters (both `LayeredMaterial` with `NATIVE_DIRECT`, on by default) subtract Bevy's own point-light term with the same radius and add the native one, so it cancels there.
 Only plain `StandardMaterial` meshes (blood decals, debug markers, the arena floor) see it: for the glint (radius 0.25) at 1 m with roughness 0.7 the specular peak drops to 0.63 of a point light with a wider lobe, which is not visible.
+
+## Torch pools: the residual no longer dims FXR lights (#323), 2026-10-23
+
+At the Outskirts gatehouse (opening shots 29 and 31, morning) the real torches throw strong warm pools on the gate wall and the ground; ours barely lit anything.
+The torches are brazier 839530 on the `o116000` stands (ModelSfxParam 116000000, dummy 200); there is no BTL light near the gatehouse.
+A light log at the matched camera showed every torch light spawned and drawn at full strength: multiplier 6.4, radius 5, falloff 0.625, squared colour (1, 0.40, 0.14), with the left torch's flame 1.3 m above its stand's base.
+So the data and the spawn are right, and the weak pool came from the scale.
+The 0.25 residual was fitted by eye at spot-056 on this same brazier while every light used `b = 1/R`, which gives 0.84 at 2 m where the traced falloff gives 0.12.
+It therefore made up for the over-wide falloff, and since #141 it dimmed the FXR lights a second time: the ground 1.3 m under the torch got 0.53 native units instead of 1.48.
+FXR lights now take the traced unit factor alone; BTL lights, which still use the untraced `b = 1/R`, keep the residual (`clustered_light_residual` in `map_material.rs`, mirrored in `native_point_lights`).
+The falloff mapping itself was checked again: `unk_ds3_p2_0` is a distance, not a ratio, since it scales with the radius across the map effects (R 40 with 10, R 640 with 320), and EvenTorset's FXR notes describe it as making the falloff stronger below 1 and the surface normal matter less above it, which is what the `t` wrap term does.
+The candle-lamp glow next to the left torch in shot 31 is not fixed: no light, effect or emissive object was found for it within the time-box.
 
 ## Flame height and rising sparks, 2026-10-15
 
@@ -345,7 +409,7 @@ The cause was the emission direction, in two places.
 
 Result at spot-056: the flame rises about 0.5 m above the coals with sparks above it, as in the reference (the coals themselves are still dark).
 At the 800140 pile the flames are about 1 m tall, which is what the data gives (height 1 to 2 times scale 0.56, plus 0.375 m/s for 1.5 s).
-Disc emitters (shape 401) still emit radially for direction 0; with the corrected rotation the 800140 smoke discs now rise through gravity and speed, the radial default is unverified.
+Disc emitters (shape 401) still emitted radially for direction 0 here; superseded by #264 below (a disk's own direction is its +Z).
 Open: spark sprites (width 0.05 times 0.56, texture 3000, rgb multiplier 15) are still fainter and fewer than in the reference, possibly a minimum screen size or bloom difference in the game.
 
 ## Emitter direction, 2026-10-22 (#60)
@@ -359,6 +423,33 @@ The InitialDirection enum (reference/fxr, as FwLo's RustSekiro `docs/kb/fxr.md` 
 The snow now blows along its region's yaw at about 8 m/s, and the 6-driven fog banks (839520, 839540, 839541, 839547) drift sideways at 0.3 to 1 m/s instead of rising.
 The torch 300163 and brazier 839530 nodes that motivated the world-up reading still rise through their negative gravity; their 6 nodes are slow (0.075 to 0.4 m/s).
 Open: object dummy orientation (FLVER dummy forward / upward) is not applied to map object effects, only the dummy position; the brazier dummy 200 faces +Z with +Y up, so it does not change these effects.
+
+## Disk emitter direction, 2026-10-22 (#264)
+
+Symptom: the night ground fire on Ashina Outskirts (`--spawn -222.37,-59.0,111.03,270,0 --hour 1`) spread its smoke flat along the ground; in the game it rises as a near-vertical column.
+The fire is the burning body pile o116060 (`o116060_2000`, ModelSfxParam 116060000, dummy 200) playing FXR 800140; the same effect is on two `SFX:焼死体の山` regions.
+Its smoke nodes are disk emitters (shape 401, radius 0.375, direction 0) turned +90 about X, with an 11.25 degree cone, 1.27 m/s and gravity -0.25 (rising), lasting 18 to 20 s.
+`emit_point` sent a disk's direction 0 out from the disk's centre, which the +90 turn lays flat, so the smoke spread sideways at 1.27 m/s.
+The reference/fxr enum (EvenTorset's fxr, `src/enums/InitialDirection.yml`) gives a point, disk or rectangle emitter's own direction as LocalNorth (+Z), a sphere's as out from its centre and a cylinder's as out from its axis.
+The disk now emits along its +Z, which the +90 turn stands upright.
+Headless, 10 s at the placement, free particles older than 1 s: before 1.9 m up for 4.3 m out from the fire; after 6.1 m up for 0.7 m out.
+The torch 300163, brazier 839530 and blowing snow 839542 do not use disk emitters and are unchanged.
+The brazier's smoke drifts 1.3 m up for 0.9 m sideways: its nodes are turned +45 about X under a node emitter (2202) with direction 3, global north, so every brazier leans the same world way; not yet compared with the game.
+Open: a box emitter's direction 0 (a random local axis inside, the face normal outside, per the same enum) is still read as +Z.
+
+## Levels of detail and node emitters, 2026-10-22 (#268)
+
+Symptom: after #264 the ground fire's smoke column read as a bright orange glow washing over Wolf; in the game the smoke is grey and only the flames and sparks are orange.
+Cause: the node tree mixed up two node types.
+Per EvenTorset's fxr `NodeType`, 2002 is LevelsOfDetail (one child at a time, by camera distance) and 2202 is NodeEmitter (its children are templates, `nodeSelector` 200 emits all, 201 one at random).
+`NodeDef::new` kept only the first child of 2202 and every child of 2002.
+So 800140 drew its near and far levels together: two 15 m additive orange glows (texture 1000, pulled 5.6 m toward the camera by its soft-sprite offset) and two smoke columns, while its near level's second template, the 604 fire sheet, never emitted.
+Now a 2002 node keeps only its first, nearest level, as FwLo's RustSekiro does, and a 2202 node keeps every template.
+The smoke colour data itself was read right: grey 0.5 times colour3 2.0 to 0.05, alpha blend, lit (lighting -2, drawn at the 1/8 stand-in).
+The lit additive layer 31421 (blend 4, rgbMultiplier 15) still adds a faint orange at the column's foot; the real light term of lit particles stays open, as in FwLo's notes.
+Effects touched: 62 common effects have a 2002 node with more than one level and 100 a 2202 node with more than one template, among them the brazier 839530 (its own 609 light, sparks and smoke now emit; before, the far level's light stood in for them) and the item glint 61 (no longer doubled by its far level).
+The torch 300163, the fog wall 11 and the snow 839500 have neither and are unchanged.
+Open: the LOD switch distances (`threshold0` is 1 in all 62 effects, `threshold1` 10 to 165) are not applied; the near level is drawn at every distance.
 
 ## Soft sprite pull and uniformScale, 2026-10-22 (#78)
 
@@ -390,3 +481,30 @@ That is the main change for the fog wall: its sprites were 5.3 to 10.5 m square 
 Every soft or uniform-scale 603 / 604 effect changes the same way.
 In the common effects, 603 nodes with (0.25, 0) as in FXR 11 are the second most common setting (609 nodes after 1897 with (1, 0)), and at least 95 depth-blended nodes have a non-zero `unkDepthBlend2` (for example (0.5, -0.5) in 56 nodes such as FXR 222001), which now pull the other way.
 A negative soft distance (for example `unkDepthBlend2` 1.5 with a small sprite) means no fade, as in the shader.
+
+## Lit particles, 2026-10-24 (#324)
+
+Symptom: the Outskirts gatehouse brazier smoke (FXR 839530, opening shot 31) was near black; in the game it is grey.
+Cause: lit particles (lighting -2 / 0) were drawn unlit at 1/8 of their rgbMultiplier, a stand-in from the 48 lit/unlit config pairs.
+The grey smoke (0.5 x colour3 2.0, hue-squared 0.58 per channel) came out at 0.07 native units.
+
+### What the game's shaders do (disassembled with d3dcompiler_47)
+
+`GXFfxtessellateSoftTexture.gpo` (the same body in its `_quad` / `_octed` domain shaders) writes a per-vertex light into `TEXCOORD6` when `g_ds_bEnableLighting`:
+- the irradiance volume's constant band, `g_IrradianceVolumeW` decoded `2 (rgb - 0.5) 2^(20 (a - 0.5))`, clamped at 0, times `g_ds_irradianceVolumeDiffuseColorScale`, volumes A and B blended by `g_ds_irradianceVolumeInterpRatio` (with `g_ds_isIVUpper` it instead evaluates the Y and W bands toward up);
+- plus every tile point light, `Diff.rgb x saturate(1 - d^2 / R^2) / (1 + 0.7 (d b)^2) x (0.75 t^2 + 0.25)` with `t = 1.4 / (1.4 + d b)`, which is the deferred point light's wrap term with N.L taken as 0 (no normal);
+- plus the tile spot lights, the same curve times the cone.
+
+`GXFfxtessellateBlendSoftTexture.ppo` then, when `g_ps_bEnableLighting`, outputs `saturate(colour) x (sun x shadow + TEXCOORD6)`.
+The colour is the hue-squared texture x vertex colour x `g_vColorScale`.
+The sun is `FC_DirLight[g_ps_envCbIndex].Col_0` (the light set's directional colour 0) times `g_ps_envCbColScale` and `saturate(g_vLightMask.x (1 - v) + v)`; there is no N.L.
+The shadow is `1 + g_ps_BillboardShadowIntensity (shadowVolume - 1)`.
+
+### What changed
+
+`particle_color` clamps a lit particle's colour to 1 and `collect_node` multiplies it by the native light at the particle (`fx_lighting.rs`), evaluated once per particle on the CPU.
+That light is the light set's sun (`direct[1]`, the map's own sun, re-read only when the light set changes), the GIIV W band at the particle (a CPU copy kept by `install_irradiance`) and the scene's point lights (map BTL and FXR 609, read back from their Bevy lights with the map shader's scale).
+Each lit node first culls the point lights and volumes to the bounds of its particles, so a particle only loops over what can reach it.
+Only lit nodes change: in 839530 the flames and embers (603, blend 4, lighting -1) are unlit and draw as before, and only the smoke node (603, blend 2, lighting -2) is lit.
+Inferred or open: the light mask, `g_ps_envCbColScale` and the volume colour scale are taken as 1 (their uploads are not traced); the sun is not shadowed; overlapping volumes blend by edge fade, not the A/B ratio; the upper-hemisphere branch and spot lights are left out; the clamp is on the colour, not texture x colour, which differs only for colours above 1.
+The castle vista chimney plume (opening shot 23) is not addressed: its effect source is not found.

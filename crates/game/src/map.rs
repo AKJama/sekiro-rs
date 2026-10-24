@@ -40,10 +40,10 @@ use bevy::world_serialization::{WorldInstance, WorldInstanceSpawner};
 use serde_json::Value;
 
 #[path = "map_story.rs"]
-pub(crate) mod story;
+pub mod story;
 
 #[path = "map_visibility.rs"]
-pub(crate) mod visibility;
+pub mod visibility;
 
 #[path = "map_lod.rs"]
 pub(crate) mod lod;
@@ -55,12 +55,13 @@ mod mesh_merge;
 pub(crate) use mesh_merge::{merge_meshes, opaque};
 
 pub(crate) use map_material::{ATTR_MAP_BLEND2, LayeredMaterial, MaterialStats};
+pub(crate) use map_material::{clustered_light_residual, native_point_light_scale};
 #[path = "sky.rs"]
 pub(crate) mod sky;
 #[path = "map_sweep.rs"]
 pub(crate) mod sweep;
 #[path = "map_world.rs"]
-pub(crate) mod world;
+pub mod world;
 
 #[path = "map_lights.rs"]
 mod local_lights;
@@ -69,7 +70,7 @@ use local_lights::{LocalLights, update_local_lights};
 #[path = "map_capture.rs"]
 mod capture;
 #[path = "capture_ready.rs"]
-pub(crate) mod ready;
+pub mod ready;
 
 use crate::lighting::{
     MapLighting, MapProbes, ProbeRegion, ShadowSettings, apply_lighting, apply_probes, spawn_lights,
@@ -168,23 +169,32 @@ pub(crate) fn world_bounds(transform: &GlobalTransform, aabb: &Aabb) -> (Vec3, V
 #[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MapSpawn;
 
-/// A piece's draw groups.
+/// A piece's draw groups. Every map root also carries a [`PartLightSet`], row 0 unless its
+/// spawn sets the authored one.
 #[derive(Component)]
+#[require(PartLightSet)]
 pub(crate) struct DrawGroups([u32; 8]);
 
-/// A map part whose MSB authors a light set other than the ordinary row 0: it is lit with
-/// the collision-selected light set, as characters are (#30).
+/// A map part's raw MSB light set id (GparamConfig light set, -1 when absent), next to its
+/// [`DrawGroups`]; its surfaces are lit with that LightSet row (#30, #67).
 #[derive(Component)]
-pub(crate) struct FollowsSceneLight;
+pub(crate) struct PartLightSet(pub(crate) i32);
+
+/// The ordinary map row, which nearly every piece and object authors.
+impl Default for PartLightSet {
+    fn default() -> Self {
+        Self(0)
+    }
+}
 
 /// A layout part row's MSB GparamConfig ids (light, fog, scattering, env map), -1 when absent.
 fn gparam_config(row: &Value) -> [i32; 4] {
     std::array::from_fn(|i| row["gparam"][i].as_i64().unwrap_or(-1) as i32)
 }
 
-/// Whether a layout part row authors its own light set (MSB GparamConfig light set id > 0).
-pub(crate) fn follows_scene_light(row: &Value) -> bool {
-    crate::lighting::part_follows_scene(gparam_config(row)[0])
+/// A layout part row's MSB light set.
+pub(crate) fn part_light_set(row: &Value) -> PartLightSet {
+    PartLightSet(gparam_config(row)[0])
 }
 
 /// Distant render-only scenery is independent of the local collision's draw groups.
@@ -226,6 +236,8 @@ struct CollisionPart {
     env_map: i32,
     /// `SceneGparam` event bytes: the family file index of layers 1 to 4 (-1: none).
     layers: [i8; 4],
+    /// `SceneGparam` transition time in seconds (negative: unset).
+    transition: f32,
 }
 
 #[derive(Resource)]
@@ -288,15 +300,15 @@ struct StreamRequest {
 /// Every GLB handle the map needs, to know when loading is done.
 /// Map GLBs are requested nearest-first from the start position, a few at a time
 /// ([`stream_assets`]), so the area around the player loads first.
-#[derive(Resource)]
+#[derive(Resource, Default)]
 pub struct Pending {
     handles: Vec<UntypedHandle>,
     /// Map piece scene instances spawned, and how many have finished spawning.
     instances: usize,
     ready: usize,
     ready_roots: std::collections::HashSet<Entity>,
-    /// When [`add_map`] was called, for the load time in the log.
-    added_at: Instant,
+    /// When the map spawned and its load started ([`spawn_map`]); nothing has loaded before.
+    started_at: Option<Instant>,
     loaded_at: Option<Instant>,
     /// GLBs in load order, the next one to request, and the GLBs requested but not finished.
     stream: Vec<StreamRequest>,
@@ -305,24 +317,13 @@ pub struct Pending {
     in_flight: Vec<UntypedHandle>,
 }
 
-impl Default for Pending {
-    fn default() -> Self {
-        Self {
-            handles: Vec::new(),
-            instances: 0,
-            ready: 0,
-            ready_roots: std::collections::HashSet::new(),
-            added_at: Instant::now(),
-            loaded_at: None,
-            stream: Vec::new(),
-            stream_index: std::collections::HashMap::new(),
-            next: 0,
-            in_flight: Vec::new(),
-        }
-    }
-}
-
 impl Pending {
+    /// The map has spawned, and every GLB it queued is requested and every scene instance
+    /// spawned. Before the map spawns nothing is queued yet, which is not loaded (#8).
+    fn streamed(&self) -> bool {
+        self.started_at.is_some() && self.next >= self.stream.len() && self.ready >= self.instances
+    }
+
     /// Every map piece and texture has loaded.
     pub fn loaded(&self) -> bool {
         self.loaded_at.is_some()
@@ -370,14 +371,15 @@ impl Pending {
         }
     }
 
-    /// Fraction of the map's GLBs (with textures) loaded and of its scene instances spawned.
-    pub fn progress(&self) -> f32 {
-        if self.loaded() {
-            return 1.0;
-        }
-        let glbs = (self.next - self.in_flight.len()) as f32 / self.stream.len().max(1) as f32;
-        let spawned = self.ready.min(self.instances) as f32 / self.instances.max(1) as f32;
-        (0.7 * glbs + 0.3 * spawned).min(0.99)
+    /// The map's GLBs (with textures) loaded, of those queued so far, for the loading bar.
+    pub(crate) fn glbs(&self) -> (usize, usize) {
+        (self.next - self.in_flight.len(), self.stream.len())
+    }
+
+    /// The map's scene instances spawned, of those queued so far, for the loading bar. The
+    /// total grows during the load as spawned scenes add instances (a third more on m11_00).
+    pub(crate) fn spawned(&self) -> (usize, usize) {
+        (self.ready, self.instances)
     }
 
     /// The GLB of stream request `index` once the stream has requested it, with its override.
@@ -606,6 +608,105 @@ fn cinematic_gparam(id: &str) -> Option<String> {
     ))
 }
 
+/// Marks an app whose connected world loads after the app is built (the start menu's, #8):
+/// [`add_map`] registers the world's systems without its data, and [`DeferredMap`] brings the
+/// data, loaded on a thread, once an area is picked.
+#[derive(Resource)]
+pub struct DeferredWorld;
+
+/// A connected world loaded for an app built with [`DeferredWorld`]: its blocks, their stories
+/// and their local lights.
+pub struct DeferredMap {
+    world: world::MapWorld,
+    stories: story::MapStory,
+    lights: LocalLights,
+}
+
+impl DeferredMap {
+    /// Loads the world of `dir` and its lights (`Send`, so on a loading thread beside the
+    /// collision); its stories come from the collision's ([`Self::add_stories`]).
+    pub fn load(dir: &Path) -> Result<Self> {
+        let id = dir
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let cache = dir
+            .parent()
+            .and_then(Path::parent)
+            .context("map folder has no cache above it")?;
+        let world = world::MapWorld::load(cache, &id, &format!("maps/{id}/"))?;
+        let args: Vec<String> = std::env::args().collect();
+        let lights = LocalLights::load_world(dir, &args, &world)?;
+        Ok(Self {
+            world,
+            stories: story::MapStory::default(),
+            lights,
+        })
+    }
+
+    /// Takes the `stories` already loaded for the collision and loads only the blocks' others.
+    pub fn add_stories(&mut self, cache: &Path, stories: story::MapStory) -> Result<()> {
+        self.stories = block_stories(cache, &self.world, stories)?;
+        Ok(())
+    }
+
+    /// Inserts the world, then the map effects that read it.
+    pub fn insert(self, world: &mut World, dir: &Path) -> Result<()> {
+        world.insert_resource(self.stories);
+        world.insert_resource(self.world);
+        world.insert_resource(self.lights);
+        crate::map_fx::insert(world, dir)
+    }
+}
+
+/// The connected world around `id` and every block's story, `stories` holding those already
+/// loaded.
+fn connected_world(
+    cache: &Path,
+    id: &str,
+    prefix: &str,
+    stories: story::MapStory,
+) -> Result<(world::MapWorld, story::MapStory)> {
+    let world = world::MapWorld::load(cache, id, prefix)?;
+    let stories = block_stories(cache, &world, stories)?;
+    Ok((world, stories))
+}
+
+/// Every block's story of `world`: those of `stories` it holds, and the others loaded.
+fn block_stories(
+    cache: &Path,
+    world: &world::MapWorld,
+    mut stories: story::MapStory,
+) -> Result<story::MapStory> {
+    stories
+        .maps
+        .retain(|block, _| world.blocks.contains_key(block));
+    for (block, layout) in &world.blocks {
+        if !stories.maps.contains_key(block)
+            && let Some(state) = story::load(cache, block, &layout.json)?
+        {
+            stories.maps.insert(block.clone(), state);
+        }
+        if let Some(state) = stories.maps.get(block) {
+            info!(
+                "{block}: offline story, {} parts, {} unsupported predicates",
+                state.parts.len(),
+                state.state.unsupported.len()
+            );
+        }
+    }
+    Ok(stories)
+}
+
+/// Moves where the map's pieces stream outwards from ([`MapScene::focus`]) before it spawns:
+/// the start menu builds the map before Wolf's start is picked.
+pub fn refocus(world: &mut World, focus: Vec3) {
+    if let Some(mut layout) = world.get_resource_mut::<Layout>() {
+        layout.scene.focus = Some(focus);
+    }
+}
+
 /// The entity whose position picks the draw groups (the free camera, or the player).
 #[derive(Component)]
 pub struct MapFocus;
@@ -659,12 +760,7 @@ pub fn player_start(dir: &Path, index: usize) -> Result<(Vec3, f32)> {
 /// [`run`]'s own: in play Q crouches. A connected world uses the block `stories` already loaded
 /// (the play world's collision, [`world::collision_world`]) and loads the rest; a map shown
 /// alone uses none.
-pub fn add_map(
-    app: &mut App,
-    dir: &Path,
-    scene: MapScene,
-    mut stories: story::MapStory,
-) -> Result<()> {
+pub fn add_map(app: &mut App, dir: &Path, scene: MapScene, stories: story::MapStory) -> Result<()> {
     let stage = |name: &str| info!("map setup: {name} at {:.1} s", crate::since_start());
     let json: Value = serde_json::from_slice(
         &std::fs::read(dir.join("layout.json")).context("reading layout.json")?,
@@ -701,7 +797,8 @@ pub fn add_map(
                 fog_set: row["fog_set"].as_i64().unwrap_or(-1) as i32,
                 scattering_set: row["scattering_set"].as_i64().unwrap_or(-1) as i32,
                 env_map: row["env_map"].as_i64().unwrap_or(-1) as i32,
-                layers: scene_layers(&row["scene_gparam"]),
+                layers: crate::lighting_selection::scene_overlays(&row["scene_gparam"]),
+                transition: scene_transition(&row["scene_gparam"]),
             });
         }
     }
@@ -720,29 +817,15 @@ pub fn add_map(
         && scene.within.is_none()
         && !app.world().contains_resource::<world::ArenaMap>()
         && !std::env::args().any(|a| a == "--arena");
+    // Only a connected world loads later; a map alone loads here as on the command line.
+    let deferred = connected && app.world().contains_resource::<DeferredWorld>();
     if connected {
-        let world = world::MapWorld::load(cache, &id, &scene.prefix)?;
-        stories
-            .maps
-            .retain(|block, _| world.blocks.contains_key(block));
-        for (block, layout) in &world.blocks {
-            if !stories.maps.contains_key(block)
-                && let Some(state) = story::load(cache, block, &layout.json)?
-            {
-                stories.maps.insert(block.clone(), state);
-            }
-            if let Some(state) = stories.maps.get(block) {
-                info!(
-                    "{block}: offline story, {} parts, {} unsupported predicates",
-                    state.parts.len(),
-                    state.state.unsupported.len()
-                );
-            }
+        if !deferred {
+            let (world, stories) = connected_world(cache, &id, &scene.prefix, stories)?;
+            app.insert_resource(stories).insert_resource(world);
+            stage("connected world and story");
         }
-        app.insert_resource(stories);
-        stage("connected world and story");
         app.add_plugins(visibility::MapVisibilityPlugin)
-            .insert_resource(world)
             .add_systems(
                 Update,
                 (world::update, world::update_detail)
@@ -783,7 +866,7 @@ pub fn add_map(
         }
     }
     app.init_resource::<crate::lighting::fog::FogSelection>();
-    crate::map_fx::install(app, dir)?;
+    crate::map_fx::install(app, dir, deferred)?;
     app.init_resource::<crate::lighting_selection::RegionSelection>();
     let args: Vec<_> = std::env::args().collect();
     let arena_name = crate::arg_value(&args, "--arena");
@@ -911,6 +994,13 @@ pub fn add_map(
         }
         app.add_systems(Update, visual_stats);
     }
+    // `--perf` CSVs carry each pass's GPU time (`gpu render/<pass>/elapsed_gpu`), so the
+    // timestamp queries must run with it too, not only under `--profile-systems`.
+    if crate::perf_log::enabled()
+        && !app.is_plugin_added::<bevy::render::diagnostic::RenderDiagnosticsPlugin>()
+    {
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+    }
     if args.iter().any(|a| a == "--profile-systems") {
         app.add_plugins((
             bevy::diagnostic::EntityCountDiagnosticsPlugin::default(),
@@ -924,7 +1014,9 @@ pub fn add_map(
     crate::map_grass::install(app, dir, &scene.prefix)?;
     stage("materials and grass");
     app.insert_resource(ShadowSettings::from_args(&gparam, hour, &args)?);
-    LocalLights::install(app, dir, &args)?;
+    if !deferred {
+        LocalLights::install(app, dir, &args)?;
+    }
     app.insert_resource(ClearColor(SKY))
         .insert_resource(GlobalAmbientLight {
             color: Color::srgb(0.80, 0.85, 1.0),
@@ -951,6 +1043,8 @@ pub fn add_map(
             light_set: 0,
             applied: None,
             source: stem,
+            fade: None,
+            revision: 0,
         })
         .init_resource::<Pending>()
         .add_observer(map_scene_ready)
@@ -962,7 +1056,14 @@ pub fn add_map(
                 (stream_assets, track_loading).chain(),
                 budget_map_shadows,
                 update_local_lights.after(world::update),
-                (pick_groups, apply_groups, apply_lighting, apply_probes).chain(),
+                (
+                    pick_groups,
+                    apply_groups,
+                    crate::lighting::advance_lighting_fade,
+                    apply_lighting,
+                    apply_probes,
+                )
+                    .chain(),
             ),
         );
     Ok(())
@@ -1013,6 +1114,13 @@ fn viewer_eye(pos: Vec3, eye: Vec3, collision: &sekiro_formats::hknp::CollisionM
     }
 }
 
+/// Setup another crate adds to the `--map` app (a game library on top of the map): the first
+/// runs before `DefaultPlugins` (asset sources), the second after the map's own plugins.
+pub static APP_HOOKS: std::sync::OnceLock<(AppHook, AppHook)> = std::sync::OnceLock::new();
+
+/// One setup step another crate adds to the `--map` app ([`APP_HOOKS`]).
+pub type AppHook = fn(&mut App);
+
 pub fn run(options: Options) -> Result<()> {
     let dir = map_dir(&options.cache, &options.id)?;
 
@@ -1030,6 +1138,9 @@ pub fn run(options: Options) -> Result<()> {
 
     raise_io_stack();
     let mut app = App::new();
+    if let Some((before, _)) = APP_HOOKS.get() {
+        before(&mut app);
+    }
     app.add_plugins((
         DefaultPlugins
             .set(crate::vram::render_plugin())
@@ -1121,6 +1232,9 @@ pub fn run(options: Options) -> Result<()> {
     }
     ready::install(&mut app);
     app.add_plugins(crate::presentation::PresentationPlugin);
+    if let Some((_, after)) = APP_HOOKS.get() {
+        after(&mut app);
+    }
     app.run();
     Ok(())
 }
@@ -1132,7 +1246,7 @@ const SKY: Color = Color::srgb(0.62, 0.68, 0.74);
 /// then reports the window as not responding).
 pub(crate) const UPLOAD_BYTES_PER_FRAME: usize = 96 << 20;
 
-pub(crate) fn upload_budget() -> bevy::render::render_asset::RenderAssetBytesPerFrame {
+pub fn upload_budget() -> bevy::render::render_asset::RenderAssetBytesPerFrame {
     bevy::render::render_asset::RenderAssetBytesPerFrame::new(UPLOAD_BYTES_PER_FRAME)
 }
 
@@ -1152,7 +1266,7 @@ pub(crate) fn texture_sampler() -> bevy::image::ImageSamplerDescriptor {
     }
 }
 
-pub(crate) fn layered_gltf_plugin() -> bevy::gltf::GltfPlugin {
+pub fn layered_gltf_plugin() -> bevy::gltf::GltfPlugin {
     bevy::gltf::GltfPlugin {
         default_sampler: texture_sampler(),
         ..default()
@@ -1226,6 +1340,7 @@ fn spawn_map(
     connected: Option<ResMut<world::MapWorld>>,
 ) {
     spawn_lights(&mut commands, &shadow);
+    pending.started_at = Some(Instant::now());
 
     let scene = &layout.scene;
     let far_enabled = !std::env::args().any(|a| a == "--no-far-scenery");
@@ -1291,13 +1406,14 @@ fn spawn_map(
                     !sekiro_sim::arena::box_within(lo, hi, center.xz(), radius)
                 })
             });
-            let mut entity = commands.spawn((DrawGroups(groups8(&row["draw_groups"])), transform));
+            let mut entity = commands.spawn((
+                DrawGroups(groups8(&row["draw_groups"])),
+                part_light_set(row),
+                transform,
+            ));
             pending.queue(&glb, None, false, (entity.id(), 0));
             if far_scenery {
                 entity.insert(FarScenery);
-            }
-            if follows_scene_light(row) {
-                entity.insert(FollowsSceneLight);
             }
             if let Some(part) = MsbPart::from_row(&layout.id, row) {
                 entity.insert(part);
@@ -1540,14 +1656,9 @@ fn apply_fly(fly: Res<Fly>, mut camera: Query<&mut Transform, With<Camera3d>>) {
     }
 }
 
-/// The four layer file indices of a collision's `SceneGparam` (-1 where absent).
-fn scene_layers(scene_gparam: &Value) -> [i8; 4] {
-    std::array::from_fn(|i| {
-        scene_gparam["event_ids"][i]
-            .as_i64()
-            .and_then(|v| i8::try_from(v).ok())
-            .unwrap_or(-1)
-    })
+/// The authored fade time of a collision's `SceneGparam` (-1 when absent).
+fn scene_transition(scene_gparam: &Value) -> f32 {
+    scene_gparam["transition_time"].as_f64().unwrap_or(-1.) as f32
 }
 
 /// Viewer key G: the next group mode.
@@ -1559,7 +1670,7 @@ fn cycle_groups(keys: Res<ButtonInput<KeyCode>>, mut groups: ResMut<Groups>) {
     }
 }
 
-/// Reuse the row index only while the current layout still names the selected collision there.
+/// Reuse the part index only while the parts still name the selected collision there.
 fn cached_index<T>(
     parts: &[T],
     cached: Option<usize>,
@@ -1568,15 +1679,6 @@ fn cached_index<T>(
     cached
         .filter(|&i| parts.get(i).is_some_and(&matches))
         .or_else(|| parts.iter().position(matches))
-}
-
-fn selected_collision_row<'a>(
-    parts: &'a [Value],
-    collision: &str,
-    cached: &mut Option<usize>,
-) -> Option<&'a Value> {
-    *cached = cached_index(parts, *cached, |p| p["name"].as_str() == Some(collision));
-    cached.and_then(|i| parts.get(i))
 }
 
 /// Finds the collision part under the camera (the nearest surface below, else the nearest
@@ -1591,17 +1693,14 @@ fn pick_groups(
     mut selection: Option<ResMut<crate::lighting_selection::LightingSelection>>,
     focus: Query<&Transform, With<MapFocus>>,
     connected: Option<Res<world::MapWorld>>,
-    mut selected_row: Local<Option<usize>>,
+    mut settled: Local<bool>,
 ) {
     let _timer = crate::perf_log::SystemTimer::start("pick_groups");
     if let Some(world) = connected {
         if let Some((block, collision)) = &world.selected
-            && let Some(row) = world.blocks[block].json["parts"]
-                .as_array()
-                .and_then(|parts| selected_collision_row(parts, collision, &mut selected_row))
-            && row["gparam"].is_array()
+            && let Some(light) = world.selected_lighting
         {
-            let config = gparam_config(row);
+            let config = light.gparam;
             let mut next_region = *region;
             next_region.enter(config);
             region.set_if_neq(next_region);
@@ -1610,15 +1709,12 @@ fn pick_groups(
             {
                 crate::lighting_selection::LightingSelection::set_overlays(
                     &mut selection.reborrow(),
-                    scene_layers(&row["scene_gparam"]),
+                    light.overlays,
+                    light.transition,
                 );
             }
             if config[0] >= 0 {
-                crate::change::set(
-                    &mut lighting.reborrow(),
-                    |l| &mut l.light_set,
-                    crate::lighting::forced_light_set().unwrap_or(config[0]),
-                );
+                select_light_set(&mut lighting, config[0], light.transition, &mut settled);
             }
             if config[1] >= 0 {
                 crate::change::set(&mut fog.reborrow(), |f| &mut f.0, config[1]);
@@ -1662,11 +1758,12 @@ fn pick_groups(
         GroupMode::Display => part.display,
         _ => part.draw,
     };
-    let light_set = part.light_set;
+    let (light_set, transition) = (part.light_set, part.transition);
     if let Some(selection) = selection.as_mut() {
         crate::lighting_selection::LightingSelection::set_overlays(
             &mut selection.reborrow(),
             part.layers,
+            part.transition,
         );
     }
     let mut next_region = *region;
@@ -1677,16 +1774,32 @@ fn pick_groups(
     }
     crate::change::set(&mut groups.reborrow(), |g| &mut g.current, Some(pi));
     if light_set >= 0 {
-        crate::change::set(
-            &mut lighting.reborrow(),
-            |l| &mut l.light_set,
-            crate::lighting::forced_light_set().unwrap_or(light_set),
-        );
+        select_light_set(&mut lighting, light_set, transition, &mut settled);
     }
     // A collision with no groups leaves the previous selection in force.
     if g.iter().any(|&w| w != 0) && groups.active != Some(g) {
         groups.active = Some(g);
         groups.dirty = true;
+    }
+}
+
+/// Moves the scene to the collision's light set row, fading over its authored transition time;
+/// the first selection (at load) switches at once.
+fn select_light_set(
+    lighting: &mut ResMut<MapLighting>,
+    row: i32,
+    transition: f32,
+    settled: &mut bool,
+) {
+    let row = crate::lighting::forced_light_set().unwrap_or(row);
+    let seconds = if *settled {
+        crate::lighting::fade_seconds(transition)
+    } else {
+        0.
+    };
+    *settled = true;
+    if lighting.light_set != row {
+        lighting.fade_to(None, row, seconds);
     }
 }
 
@@ -1871,7 +1984,7 @@ fn track_loading(
     if pending.loaded_at.is_some() {
         return;
     }
-    if pending.next < pending.stream.len() || pending.ready < pending.instances {
+    if !pending.streamed() {
         return;
     }
     // A GLTF scene contains nested node worlds. The outer scene's Ready event
@@ -1889,9 +2002,11 @@ fn track_loading(
         .all(|h| asset_finished(&assets, h.id()));
     if done {
         info!(
-            "all map assets loaded ({} instances) {:.1} s after the map was added",
+            "all map assets loaded ({} instances) {:.1} s after the map spawned",
             pending.instances,
-            pending.added_at.elapsed().as_secs_f32()
+            pending
+                .started_at
+                .map_or(0.0, |t| t.elapsed().as_secs_f32())
         );
         pending.loaded_at = Some(Instant::now());
     }
@@ -1994,32 +2109,84 @@ pub fn parse_camera(arg: Option<&str>) -> Result<Option<[f32; 5]>> {
 mod tests {
     use super::*;
 
+    /// The start menu builds the map before an area is picked: its empty stream until the map
+    /// spawns is not a finished load, or the loading bar would jump and the gate open early (#8).
     #[test]
-    fn cached_collision_selection_tracks_names_and_layout_changes() {
-        let mut parts = vec![
-            serde_json::json!({"name": "h0", "gparam": [0, 1, 2, 3]}),
-            serde_json::json!({"name": "h1", "gparam": [4, 5, 6, 7]}),
-        ];
+    fn nothing_is_streamed_before_the_map_spawns() {
+        let mut pending = Pending::default();
+        assert!(!pending.streamed());
+        pending.started_at = Some(Instant::now());
+        assert!(pending.streamed());
+        pending.queue("a.glb", None, false, (Entity::PLACEHOLDER, 0));
+        assert!(!pending.streamed());
+    }
+
+    #[test]
+    fn cached_index_tracks_names_and_reordering() {
+        let mut parts = vec!["h0", "h1"];
         let mut cached = None;
         for name in ["h0", "h0", "h1", "missing", "h0"] {
-            assert_eq!(
-                selected_collision_row(&parts, name, &mut cached),
-                parts.iter().find(|p| p["name"] == name),
-            );
+            cached = cached_index(&parts, cached, |p| *p == name);
+            assert_eq!(cached, parts.iter().position(|p| *p == name));
         }
         parts.swap(0, 1);
-        assert_eq!(
-            selected_collision_row(&parts, "h0", &mut cached),
-            Some(&parts[1])
-        );
-        // Another block or a replaced layout can reuse the name with different configuration.
-        parts[1]["gparam"] = serde_json::json!([8, 9, 10, 11]);
-        assert_eq!(
-            gparam_config(selected_collision_row(&parts, "h0", &mut cached).unwrap()),
-            [8, 9, 10, 11],
-        );
+        assert_eq!(cached_index(&parts, cached, |p| *p == "h0"), Some(1));
         parts.clear();
-        assert!(selected_collision_row(&parts, "h0", &mut cached).is_none());
+        assert_eq!(cached_index(&parts, cached, |p| *p == "h0"), None);
+    }
+
+    /// #311: a collision's lighting is read from its layout row once, at load.
+    #[test]
+    fn collision_lighting_reads_the_row_once() {
+        let row = serde_json::json!({
+            "name": "h022500",
+            "gparam": [100, 0, 0, 0],
+            "scene_gparam": {"event_ids": [1, 5, 0, -1], "transition_time": 1.0},
+        });
+        assert_eq!(
+            world::CollisionLighting::from_row(&row),
+            Some(world::CollisionLighting {
+                gparam: [100, 0, 0, 0],
+                // A byte of 0 selects no layer (#287).
+                overlays: [1, 5, -1, -1],
+                transition: 1.,
+            })
+        );
+        let unset = serde_json::json!({"name": "h0", "gparam": [7, -1, -1, -1]});
+        assert_eq!(
+            world::CollisionLighting::from_row(&unset).map(|l| (l.overlays, l.transition)),
+            Some(([-1; 4], -1.))
+        );
+        assert_eq!(
+            world::CollisionLighting::from_row(&serde_json::json!({"name": "h1"})),
+            None
+        );
+    }
+
+    /// #311: moving onto a part with the light set already in force starts no fade and leaves
+    /// the lighting unchanged; another light set fades over the authored time.
+    #[test]
+    fn same_light_set_starts_no_fade() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.insert_resource(MapLighting {
+            light_set: 100,
+            ..default()
+        });
+        let select = |row: i32| {
+            move |mut lighting: ResMut<MapLighting>, mut settled: Local<bool>| {
+                *settled = true;
+                select_light_set(&mut lighting, row, 1., &mut settled);
+            }
+        };
+        world.run_system_once(select(100)).unwrap();
+        let lighting = world.resource::<MapLighting>();
+        assert!(lighting.fade.is_none());
+        assert_eq!((lighting.light_set, lighting.revision), (100, 0));
+        world.run_system_once(select(110)).unwrap();
+        let lighting = world.resource::<MapLighting>();
+        assert_eq!(lighting.light_set, 110);
+        assert!(lighting.fade.is_some());
     }
 
     /// #46: the map's far plane must not reset a camera's field of view (it forced 60 degrees on
@@ -2203,6 +2370,7 @@ mod tests {
                 scattering_set: config[2],
                 env_map: config[3],
                 layers: [-1; 4],
+                transition: -1.,
             })
             .collect();
         let mut app = App::new();
@@ -2239,6 +2407,8 @@ mod tests {
                 light_set: 0,
                 applied: None,
                 source: String::new(),
+                fade: None,
+                revision: 0,
             })
             .init_resource::<crate::lighting::fog::FogSelection>()
             .init_resource::<crate::lighting_selection::RegionSelection>()
