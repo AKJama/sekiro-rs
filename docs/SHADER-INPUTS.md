@@ -250,7 +250,11 @@ Light 1 can be rotated by the camera matrix when `Light1 FollowedCamera` is set 
 Ambient: with `U = rgb*rgb*W` for Hemi Up and `D` for Hemi Down, `AmbientSH[c] = (a * (U_c - D_c)/2, (U_c + D_c)/2)` for `c = r,g,b`, where `a` is a hemisphere axis from the set (`+0x220..+0x228`, default up).
 Irradiance at normal `N` is therefore `mean + dot(a,N)*(up-down)/2`.
 `AmbientReflection` is another squared colour (`+0x230..+0x23c`) times its own W.
-Confidence: verified for the arithmetic; the angle-to-vector construction (`30e520`, `30e6c0`) was not transcribed.
+Confidence: verified for the arithmetic.
+Angle-to-vector (`30e6c0`, traced for #322): from GPARAM (pitch, yaw) it builds `(cos p sin y, -sin p, cos p cos y)` (`1423843a0` is sin, `142383ea0` is cos), then `30e520` rotates it by an identity quaternion (`3f087e0`).
+The constructor default `asin(-0.7071), atan2(0.7071, 0)` maps back to the constant `(0.7071, 0.7071, 0)` at `32897d0`, which confirms the sin/cos roles.
+This matches our `Ry(yaw) Rx(pitch) +Z` plus the X mirror in `lighting.rs`, so the sun direction itself is exact for a given hour.
+Scene context `+0x112a8` is a "TimeOfDay" debug float (0-24, menu at `146204`), read only by `15c410` into a constant buffer; no writer was found, so the clock hour per story variant is still unknown.
 Our renderer: convert `rgb*rgb*W` to linear scene radiance, and fix a single scene-to-Bevy scale instead of separate 9000 lux and 900 candela guesses.
 
 ## SC_PreExposure producer (functions `1424e0`, `15cfe0`, `140fa0`)
