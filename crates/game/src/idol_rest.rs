@@ -36,6 +36,51 @@ pub(super) fn install(app: &mut App) {
     app.init_resource::<KitBefore>()
         .add_systems(Startup, spawn_dark)
         .add_systems(Update, rest_effect.run_if(crate::menu::active));
+    if std::env::var_os("PLAY_IDOL_AUTO_REST").is_some() {
+        app.add_systems(Last, rest_counts);
+    }
+}
+
+/// #335 diagnostics: every 15 frames, what is drawn, lit and simulated.
+#[allow(clippy::type_complexity)]
+fn rest_counts(
+    sim: NonSend<Sim>,
+    mut frame: Local<u64>,
+    meshes: Query<&bevy::camera::visibility::ViewVisibility, With<Mesh3d>>,
+    points: Query<(&PointLight, &bevy::camera::visibility::ViewVisibility)>,
+    spots: Query<(&SpotLight, &bevy::camera::visibility::ViewVisibility)>,
+) {
+    *frame += 1;
+    if !(*frame).is_multiple_of(15) {
+        return;
+    }
+    let visible = meshes.iter().filter(|v| v.get()).count();
+    let lit = points.iter().filter(|(_, v)| v.get()).count();
+    let shadow_points = points
+        .iter()
+        .filter(|(l, v)| v.get() && l.shadow_maps_enabled)
+        .count();
+    let shadow_spots = spots
+        .iter()
+        .filter(|(l, v)| v.get() && l.shadow_maps_enabled)
+        .count();
+    let (active, alive) = sim.duel.population.as_ref().map_or((0, 0), |p| {
+        (
+            p.foes.iter().filter(|f| f.active()).count(),
+            p.foes
+                .iter()
+                .filter(|f| !f.duel.rules.fighters[1].dead())
+                .count(),
+        )
+    });
+    info!(
+        "rest counts: phase {:?} rest {:?} meshes {visible}/{} points {lit}/{} shadow views {} foes active {active} alive {alive}",
+        sim.duel.idol_phase(),
+        sim.duel.idol_rest().map(|r| r.secs),
+        meshes.iter().count(),
+        points.iter().count(),
+        shadow_points * 6 + shadow_spots,
+    );
 }
 
 /// The dark is a covering screen of its own (`crate::game_ui::Covers`), so the idol menu's cover
