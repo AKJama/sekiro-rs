@@ -420,11 +420,34 @@ pub(super) fn menu_keys(
     mut travel: ResMut<idol_travel::TravelMenu>,
     mut rested: ResMut<super::idol_rest::KitBefore>,
     idols: Res<Idols>,
+    time: Res<Time>,
+    mut auto: Local<(f32, bool)>,
     mut sim: NonSendMut<Sim>,
 ) {
     let (hovered, clicked) = pointed.take(moved.read().count() > 0);
+    if sim.duel.idol_phase().is_none() {
+        *auto = (0.0, false);
+    }
     if sim.duel.idol_phase() != Some(IdolPhase::Praying) || travel.open {
         return;
+    }
+    // A live check's rest (`PLAY_IDOL_AUTO_REST=1`, #335): 2 s into a prayer Wolf rests, and
+    // 2 s into the prayer after it he stands up.
+    if std::env::var_os("PLAY_IDOL_AUTO_REST").is_some() {
+        auto.0 += time.delta_secs();
+        if auto.0 >= 2.0 {
+            auto.0 = 0.0;
+            if auto.1 {
+                info!("idol: auto rest: standing up");
+                sim.duel.leave_idol();
+            } else {
+                auto.1 = true;
+                rested.0 = Some(sim.duel.kit.clone());
+                sim.duel.rest_at_idol();
+                info!("idol: rest taken (auto)");
+            }
+            return;
+        }
     }
     let pad = |b| pads.iter().any(|p| p.just_pressed(b));
     let key = |k: &[KeyCode]| keys.any_just_pressed(k.iter().copied());
