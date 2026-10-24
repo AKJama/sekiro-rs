@@ -1,6 +1,7 @@
 import bevy_pbr::render::forward_io::Vertex;
 import bevy_pbr::render::forward_io::VertexOutput;
 import bevy_pbr::render::mesh_view_bindings::view;
+import bevy_pbr::render::mesh_functions::get_world_from_local;
 
 
 struct SkyInputs {
@@ -16,6 +17,17 @@ struct SkyInputs {
 @vertex
 fn vertex(v: Vertex) -> VertexOutput {
     var o: VertexOutput;
+    if sky.control.x>3.5 {
+        // The engine's o005900 billboard: its transform is camera-relative (see `sky.rs`),
+        // so it sits at a finite 25 m and nearer scene geometry occludes it.
+        let offset=(get_world_from_local(v.instance_index)*vec4(v.position,1.0)).xyz;
+        o.world_position=vec4(offset,0.0);
+        o.world_normal=normalize(offset);
+        o.position=view.clip_from_world*vec4(offset+view.world_position,1.0);
+        o.uv=v.uv;
+        o.uv_b=v.uv_b;
+        return o;
+    }
     // Translation cancels exactly. Reverse-Z zero is infinity, with depth writes disabled.
     o.world_position=vec4(v.position,0.0);
     o.world_normal=normalize(v.position);
@@ -35,6 +47,24 @@ fn fragment(v: VertexOutput) -> @location(0) vec4<f32> {
     let height=max(ray.y,0.0);
     let sun=max(dot(ray,sky.sun.xyz),0.0);
     var color: vec3<f32>;
+    if sky.control.x>3.5 {
+        // Native M[Moon] forward: B is the hard disc, G the surface detail and R a soft
+        // halo, all clamp-sampled about the quad centre. By day the emissive disc
+        // saturates to white, which is the sun the game shows.
+        let centre=v.uv-vec2(0.5);
+        let disc=textureSample(high,high_sampler,centre*f(4u)+vec2(0.5));
+        let halo=min(power(textureSample(high,high_sampler,centre*sky.uv[4].xy+vec2(0.5)).r
+            *(1.0+f(9u)),f(10u)),1.0);
+        let alpha=clamp(mix(disc.b,halo,f(7u))*f(11u),0.0,1.0);
+        let shifted=v.uv+sky.uv[1].xy-vec2(0.5);
+        let angle=f(3u);
+        let rotated=vec2(shifted.x*cos(angle)-shifted.y*sin(angle),
+            shifted.x*sin(angle)+shifted.y*cos(angle));
+        let rim=textureSample(high,high_sampler,rotated*sky.uv[3].xy+vec2(0.5)).r;
+        let tint=mix(c(0u),c(2u),min(power((1.0-rim)*(1.0+f(5u)),f(6u)),1.0));
+        let colour=mix(disc.g*tint,c(1u),f(7u));
+        return vec4(max(colour,vec3(0.0))*sky.control.y*view.exposure,alpha);
+    }
     if sky.control.x>2.5 {
         // Native FarMountain is a painted RGBA range with its own height-colour blend.
         // Its night material deliberately fades the upper, more distant painted layers.

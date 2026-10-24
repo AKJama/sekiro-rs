@@ -385,7 +385,19 @@ Two details are stand-ins, not traced:
 - The CPU-generated 13-tap `Sample13WeightforGlow` weights are replaced by a standard 13-tap separable Gaussian with sigma 2 texels at every level.
 
 `--no-sun-glow` turns the pass off.
+
 The glow reaches the scene only through the glare, times the bloom's final colour, so a camera with no bloom (`--no-bloom`, or an authored bloom gain of 0) gets no glow pass and no depth sampling for it.
+
+### Sun disc: the o005900 billboard (#61)
+
+The hard sun disc of the real game is not in the sky dome (whose lobe is a broad `cos^20`) but the m89 object `o005900` (entity 8901000, material `M[Moon]`).
+`MoveMapStep` (`140a77090`) calls `140892d60` every frame, which finds the object by model id 5900 and places it at the camera plus 25 m (the constructor's default "Moon Distance", `140a6f060`) along the block light's direction, as a billboard facing back along it.
+Its forward shader draws texture `m99_Moon_3m` (`other/maptex.tpf`) clamp-sampled about the quad centre: B is a hard disc at UV scale `float_4` 6, G the surface detail times `color_2` (2.5), R an optional halo (`float_7` 0 leaves it off), alpha the disc, glow output zero.
+By day the emissive disc saturates to white and is the sun; at night the same object is the moon.
+`sky.rs` draws it with the sky material's mode 4, at its finite distance so nearer geometry occludes it; `--no-sun-disc` hides it.
+Not traced: the light-bank row and time blend `140892d60` uses (we use the selected sun direction), and whether events ever hide 8901000.
+Open gap: the real daytime disc is a saturated white sun, while ours still shows the moon's surface detail at about sky brightness.
+`140892d60` also passes the time state to `140e89f60`, `140e89ee0` and `140e89df0` on the object, which likely set its per-time appearance; they are not traced yet.
 
 ## Verification
 

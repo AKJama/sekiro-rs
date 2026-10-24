@@ -72,6 +72,7 @@ pub(crate) const KEPT_SWITCHES: &[&str] = &[
     "--no-fog-surfaces",
     "--no-dof",
     "--no-sun-glow",
+    "--no-sun-disc",
     "--no-shadow",
     "--no-bloom",
     "--no-auto-exposure",

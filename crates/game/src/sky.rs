@@ -99,7 +99,9 @@ impl Material for SkyMaterial {
         false
     }
     fn alpha_mode(&self) -> AlphaMode {
-        if self.inputs.control.x > 2.5 {
+        if self.inputs.control.x > 3.5 {
+            AlphaMode::Blend
+        } else if self.inputs.control.x > 2.5 {
             AlphaMode::Mask(self.inputs.control.w)
         } else if self.inputs.control.x > 1.5 {
             AlphaMode::Blend
@@ -184,6 +186,100 @@ struct Dome;
 struct CloudDome;
 #[derive(Component)]
 struct Horizon;
+/// The engine's `o005900` sun/moon billboard (M[Moon]); see [`celestial_transform`].
+#[derive(Component)]
+struct Celestial;
+
+/// `MoveMapStep` places `o005900` this far from the camera (its constructor's 25.0, the
+/// "Moon Distance" debug default; `140a6f060`).
+const CELESTIAL_DISTANCE: f32 = 25.;
+
+/// Camera-relative placement of the `o005900` billboard, as `140892d60` does every frame:
+/// the camera plus the distance along the block light's direction, its quad turned to face
+/// back along that direction. By day that light is the sun, so the disc is the sun.
+fn celestial_transform(toward: Vec3) -> Transform {
+    let d = toward.normalize_or(Vec3::Y);
+    let right = Vec3::Y.cross(d).normalize_or(Vec3::X);
+    let up = d.cross(right);
+    Transform {
+        translation: d * CELESTIAL_DISTANCE,
+        rotation: Quat::from_mat3(&Mat3::from_cols(right, up, d)),
+        scale: Vec3::ONE,
+    }
+}
+
+/// The top mip of an uncompressed 32-bit X8R8G8B8 DDS (Bevy's DDS reader rejects that
+/// format) as linear RGBA8, with the unused byte as opaque alpha.
+fn bgrx_image(dds: &[u8]) -> Result<Image> {
+    let word = |o: usize| -> Result<u32> {
+        Ok(u32::from_le_bytes(
+            dds.get(o..o + 4).context("truncated DDS")?.try_into()?,
+        ))
+    };
+    anyhow::ensure!(dds.get(..4) == Some(b"DDS "), "not a DDS");
+    // Pixel format: RGB flag, 32 bits, red mask 0x00ff0000 (byte 2 of each texel).
+    anyhow::ensure!(
+        word(80)? & 0x40 != 0 && word(88)? == 32 && word(92)? == 0x00ff_0000,
+        "expected an X8R8G8B8 DDS"
+    );
+    let (height, width) = (word(12)?, word(16)?);
+    let texels = dds
+        .get(128..128 + 4 * (width * height) as usize)
+        .context("truncated DDS pixels")?;
+    let rgba: Vec<u8> = texels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|[b, g, r, _]| [*r, *g, *b, 255])
+        .collect();
+    Ok(Image::new(
+        bevy::render::render_resource::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        bevy::render::render_resource::TextureDimension::D2,
+        rgba,
+        bevy::render::render_resource::TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::default(),
+    ))
+}
+
+/// The `M[Moon]` material and texture the billboard draws with, from the shared MTD
+/// archive and `other/maptex.tpf` (the object's FLVER names `m99_Moon_3m`).
+fn celestial_material(app: &mut App, cache: &Path) -> Result<SkyMaterial> {
+    let mtd = sekiro_formats::mtd::parse(&std::fs::read(
+        cache.join("raw/mtd/allmaterialbnd.mtdbnd.d/M[Moon].mtd"),
+    )?)?;
+    let params: serde_json::Map<String, Value> = mtd
+        .params
+        .iter()
+        .filter_map(|p| match &p.value {
+            sekiro_formats::mtd::ParamValue::Floats(v) => Some((p.name.clone(), v.clone().into())),
+            _ => None,
+        })
+        .collect();
+    let inputs = inputs(&serde_json::json!({ "shader": mtd.shader, "params": params }));
+    let tpf = std::fs::read(cache.join("raw/other/maptex.tpf"))?;
+    let texture = sekiro_formats::tpf::parse(&tpf)?
+        .into_iter()
+        .find(|t| t.name.eq_ignore_ascii_case("m99_Moon_3m"))
+        .context("m99_Moon_3m in other/maptex.tpf")?;
+    let mut image = bgrx_image(texture.dds)?;
+    // Every M[Moon] sample goes through the clamp sampler, so the scaled disc does not tile.
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge,
+        address_mode_v: ImageAddressMode::ClampToEdge,
+        ..default()
+    });
+    let image = app.world_mut().resource_mut::<Assets<Image>>().add(image);
+    Ok(SkyMaterial {
+        inputs,
+        high: image.clone(),
+        low: image,
+        write_depth: false,
+    })
+}
 
 // common.emevd event 100 activates these m89 groups with 2012[1].
 // Story time flags 9800..9803 map to the matching authored light/probe hour keys.
@@ -217,7 +313,9 @@ fn selection(id: &str, hour: f32) -> &'static str {
 
 fn inputs(row: &Value) -> SkyInputs {
     let shader = row["shader"].as_str().unwrap_or_default();
-    let prefix = if shader.contains("Ver2") {
+    let prefix = if shader.contains("M[Moon]") {
+        "M_Moon__snp_0_"
+    } else if shader.contains("Ver2") {
         "M_Sky__SkyDome_Ver2_snp_0_"
     } else if shader.contains("FarMountain") {
         "M_LandScape__FarMountain_snp_0_"
@@ -265,7 +363,9 @@ fn inputs(row: &Value) -> SkyInputs {
         uv: std::array::from_fn(|i| vector(&format!("{prefix}float2_{i}"))),
         sun: Vec4::Y,
         control: Vec4::new(
-            if prefix.contains("FarMountain") {
+            if prefix.contains("Moon") {
+                4.
+            } else if prefix.contains("FarMountain") {
                 3.
             } else if prefix.contains("Ver2") {
                 1.
@@ -603,6 +703,37 @@ pub(super) fn install(app: &mut App, cache: &Path, id: &str, hour: f32) -> Resul
         NotShadowCaster,
         NotShadowReceiver,
     ));
+    let celestial = (!std::env::args().any(|a| a == "--no-sun-disc"))
+        .then(|| {
+            celestial_material(app, cache)
+                .and_then(|m| Ok((m, mesh(&dir.join("models/o005900.glb"), 0)?)))
+        })
+        .transpose();
+    match celestial {
+        Ok(None) => {}
+        Ok(Some((material, quad))) => {
+            let material = app
+                .world_mut()
+                .resource_mut::<Assets<SkyMaterial>>()
+                .add(material);
+            let quad = app.world_mut().resource_mut::<Assets<Mesh>>().add(quad);
+            app.world_mut().spawn((
+                Celestial,
+                Mesh3d(quad),
+                MeshMaterial3d(material),
+                celestial_transform(Vec3::Y),
+                if library.legacy {
+                    Visibility::Hidden
+                } else {
+                    Visibility::Inherited
+                },
+                NoFrustumCulling,
+                NotShadowCaster,
+                NotShadowReceiver,
+            ));
+        }
+        Err(e) => warn!("incomplete sky fidelity: no o005900 sun/moon billboard: {e:#}"),
+    }
     info!("authored sky {} for {id} at {hour}h", library.current);
     app.insert_resource(library)
         .init_resource::<SkyGlowScale>()
@@ -645,6 +776,7 @@ fn update(
     mut domes: Query<(&mut Mesh3d, &mut MeshMaterial3d<SkyMaterial>), With<Dome>>,
     mut clouds: Clouds<'_, '_>,
     mut horizons: Horizons<'_, '_>,
+    mut celestial: Query<&mut Transform, With<Celestial>>,
     scene: Option<Res<crate::arena_b::Scene>>,
     story: Res<crate::lighting_selection::LightingSelection>,
     map_scene: Res<crate::lighting_selection::MapEventScene>,
@@ -700,6 +832,12 @@ fn update(
     if let Some(mut material) = materials.get_mut(&library.materials[&selected]) {
         material.inputs.sun = set.sun_toward.extend(0.);
         material.inputs.control.z = time.elapsed_secs();
+    }
+    for mut transform in &mut celestial {
+        let placed = celestial_transform(set.sun_toward);
+        if *transform != placed {
+            *transform = placed;
+        }
     }
     for (mut mesh, mut handle, mut visibility) in &mut clouds {
         if library.legacy {
@@ -856,6 +994,32 @@ mod tests {
         .init_resource::<crate::lighting_selection::MapEventScene>()
         .add_systems(Update, update);
         app
+    }
+
+    #[test]
+    fn sun_billboard_follows_the_light_direction() {
+        // Low morning sun, high noon sun, a sun behind the camera and the zenith.
+        for toward in [
+            Vec3::new(0.8, 0.2, -0.5),
+            Vec3::new(-0.1, 0.95, 0.3),
+            Vec3::new(0.0, 0.1, 1.0),
+            Vec3::Y,
+        ] {
+            let d = toward.normalize();
+            let t = celestial_transform(toward * 3.);
+            // 25 m from the camera, along the light whatever the input vector's length.
+            assert!(
+                t.translation.abs_diff_eq(d * CELESTIAL_DISTANCE, 1e-4),
+                "{toward}"
+            );
+            // The quad's normal points along the light, so it faces the camera square on.
+            assert!((t.rotation * Vec3::Z).abs_diff_eq(d, 1e-4), "{toward}");
+            assert!((t.rotation * Vec3::X).dot(d).abs() < 1e-4, "{toward}");
+        }
+        // A sun moved across the sky moves the disc with it.
+        let a = celestial_transform(Vec3::new(1., 0.2, 0.)).translation;
+        let b = celestial_transform(Vec3::new(-1., 0.2, 0.)).translation;
+        assert!(a.x > 20. && b.x < -20.);
     }
 
     #[test]
